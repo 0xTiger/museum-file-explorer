@@ -413,8 +413,8 @@ fn units_per_row(width: f32) -> usize {
 }
 
 /// Puts each group of books into consecutive bookcases, each group starting
-/// on a fresh one. Returns `None` if there are not enough slots. Unused wall
-/// slots are kept as empty bookcases; unused freestanding slots are dropped.
+/// on a fresh one. Returns `None` if there are not enough slots. Unused slots
+/// are dropped, so no empty bookcases are built.
 fn fill_slots(
     groups: &[(Option<String>, Vec<FsEntry>)],
     slots: &[(UnitKind, Place)],
@@ -452,11 +452,6 @@ fn fill_slots(
             }
         }
         finish(current.0, current.1, label.clone(), &mut books);
-    }
-    for &(kind, place) in &slots[next.min(slots.len())..] {
-        if kind == UnitKind::Wall {
-            finish(UnitFill::new(kind), place, None, &mut books);
-        }
     }
     Some((units, books))
 }
@@ -555,12 +550,15 @@ pub fn compute(
             .map(|(d, f)| (Some(format!("{}/", d.name)), f.clone())),
     );
     for (label, group) in all {
-        if label.is_none() && group.is_empty() {
-            continue;
-        }
+        // Empty folders get an empty, labelled bookcase. But no bookcase for
+        // "no loose files", or for folders cut off by the book limit.
+        let empty_folder = label.is_some() && group.is_empty();
         let room_left = MAX_BOOKS.saturating_sub(placed);
         not_shown += group.len().saturating_sub(room_left);
         let group: Vec<_> = group.into_iter().take(room_left).collect();
+        if group.is_empty() && !empty_folder {
+            continue;
+        }
         placed += group.len();
         groups.push((label, group));
     }
@@ -820,8 +818,9 @@ mod tests {
         Aabb { min: a.min(b), max: a.max(b) }
     }
 
-    /// Bookcases must stay inside the room, never overlap each other, and
-    /// leave every doorway (and the approach to it) clear.
+    /// Bookcases must stay inside the room, never overlap each other, only be
+    /// empty when they stand for an empty folder, and leave every doorway
+    /// (and the approach to it) clear.
     #[test]
     fn bookcases_fit_and_keep_doorways_clear() {
         let mut dirs: Vec<PathBuf> = vec!["/usr".into(), "/usr/share".into(), "/etc".into()];
@@ -859,6 +858,27 @@ mod tests {
                 for a in &approaches {
                     assert!(!overlaps(b, a), "{dir:?}: bookcase {i} blocks a doorway");
                 }
+            }
+            for (i, b) in boxes.iter().enumerate() {
+                let has_books = l
+                    .books
+                    .iter()
+                    .any(|book| book.center.cmpge(b.min).all() && book.center.cmple(b.max).all());
+                let empty_folder = l.units[i].label.as_ref().is_some_and(|name| {
+                    let path = dir.join(name.trim_end_matches('/'));
+                    // No files as the viewer sees them: hidden files not
+                    // shown, files in (empty) subfolders included.
+                    let list = |p: &Path| fsread::list_dir(p, false, &always).unwrap_or_default();
+                    list(&path).iter().all(|e| {
+                        e.kind == EntryKind::Dir
+                            && list(&e.path).iter().all(|s| s.kind == EntryKind::Dir)
+                    })
+                });
+                assert!(
+                    has_books || empty_folder,
+                    "{dir:?}: bookcase {i} ({:?}) is empty",
+                    l.units[i].label
+                );
             }
             // Every book sits inside some bookcase.
             for book in &l.books {
