@@ -1,0 +1,180 @@
+//! Read-only filesystem access.
+//!
+//! Everything in this module only *reads*: it lists directories, reads
+//! metadata and reads the first few bytes of files for previews. Nothing in
+//! this program ever creates, writes, renames or deletes anything on disk.
+
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use std::collections::HashSet;
+
+/// Bytes read from a file for its preview.
+const PREVIEW_BYTES: u64 = 4096;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Dir,
+    File,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct FsEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub kind: EntryKind,
+    pub is_symlink: bool,
+    /// File size in bytes (0 for directories).
+    pub size: u64,
+    /// Number of visible children for directories, `None` if unknown/unreadable.
+    pub child_count: Option<usize>,
+    pub modified: Option<SystemTime>,
+    pub readonly: bool,
+}
+
+/// Lists a directory. Directories come first, then files, both sorted
+/// case-insensitively by name. Hidden entries are skipped unless
+/// `show_hidden` is set or the path is in `always_show`.
+pub fn list_dir(
+    dir: &Path,
+    show_hidden: bool,
+    always_show: &HashSet<PathBuf>,
+) -> io::Result<Vec<FsEntry>> {
+    let mut entries: Vec<FsEntry> = fs::read_dir(dir)?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let path = e.path();
+            let hidden = name.starts_with('.');
+            if hidden && !show_hidden && !always_show.contains(&path) {
+                return None;
+            }
+            Some(read_entry(path, name))
+        })
+        .collect();
+
+    entries.sort_by(|a, b| {
+        let rank = |e: &FsEntry| match e.kind {
+            EntryKind::Dir => 0,
+            EntryKind::File => 1,
+            EntryKind::Other => 2,
+        };
+        rank(a)
+            .cmp(&rank(b))
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+fn read_entry(path: PathBuf, name: String) -> FsEntry {
+    let link_meta = fs::symlink_metadata(&path).ok();
+    let is_symlink = link_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+    // Follow symlinks for the target's type and size; fall back to the link itself.
+    let meta = fs::metadata(&path).ok().or(link_meta);
+
+    let kind = match &meta {
+        Some(m) if m.is_dir() => EntryKind::Dir,
+        Some(m) if m.is_file() => EntryKind::File,
+        _ => EntryKind::Other,
+    };
+
+    FsEntry {
+        name,
+        kind,
+        is_symlink,
+        size: meta.as_ref().filter(|m| m.is_file()).map_or(0, |m| m.len()),
+        child_count: None,
+        modified: meta.as_ref().and_then(|m| m.modified().ok()),
+        readonly: meta.as_ref().is_some_and(|m| m.permissions().readonly()),
+        path,
+    }
+}
+
+/// Reads the beginning of a file (read-only) and renders it as text, or as a
+/// hex dump if it looks binary.
+pub fn preview(path: &Path) -> String {
+    let mut buf = Vec::new();
+    let read = File::open(path).and_then(|f| f.take(PREVIEW_BYTES).read_to_end(&mut buf));
+    if let Err(e) = read {
+        return format!("<cannot read: {e}>");
+    }
+    if buf.is_empty() {
+        return "<empty file>".into();
+    }
+
+    let text = match std::str::from_utf8(&buf) {
+        Ok(s) => Some(s),
+        // The read may have cut a multi-byte character in half at the end.
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&buf[..e.valid_up_to()]).ok(),
+        Err(_) => None,
+    };
+
+    match text {
+        Some(s) if !s.contains('\0') => {
+            const MAX_LINES: usize = 40;
+            const MAX_COLS: usize = 90;
+            let mut out: Vec<String> = s
+                .lines()
+                .take(MAX_LINES)
+                .map(|l| {
+                    let l = l.replace('\t', "    ");
+                    if l.chars().count() > MAX_COLS {
+                        l.chars().take(MAX_COLS).chain("…".chars()).collect()
+                    } else {
+                        l
+                    }
+                })
+                .collect();
+            if s.lines().count() > MAX_LINES || buf.len() as u64 == PREVIEW_BYTES {
+                out.push("…".into());
+            }
+            out.join("\n")
+        }
+        _ => {
+            let mut out = String::from("<binary file>\n\n");
+            for (i, chunk) in buf.chunks(16).take(16).enumerate() {
+                let hex: Vec<String> = chunk.iter().map(|b| format!("{b:02x}")).collect();
+                let ascii: String = chunk
+                    .iter()
+                    .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+                    .collect();
+                out.push_str(&format!("{:08x}  {:<48} {}\n", i * 16, hex.join(" "), ascii));
+            }
+            out
+        }
+    }
+}
+
+pub fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+pub fn human_age(t: Option<SystemTime>) -> String {
+    let Some(t) = t else { return "unknown".into() };
+    let Ok(age) = SystemTime::now().duration_since(t) else {
+        return "in the future".into();
+    };
+    let s = age.as_secs();
+    match s {
+        0..60 => format!("{s}s ago"),
+        60..3600 => format!("{}m ago", s / 60),
+        3600..86400 => format!("{}h ago", s / 3600),
+        86400..2_592_000 => format!("{}d ago", s / 86400),
+        2_592_000..31_536_000 => format!("{} months ago", s / 2_592_000),
+        _ => format!("{:.1} years ago", s as f64 / 31_536_000.0),
+    }
+}

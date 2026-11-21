@@ -1,0 +1,294 @@
+//! First-person walking, mouse look, collision and interaction.
+
+use std::f32::consts::PI;
+use std::path::PathBuf;
+
+use bevy::input::mouse::AccumulatedMouseMotion;
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+
+use crate::fsread::{self, EntryKind};
+use crate::layout::{CORRIDOR_LEN, Place};
+use crate::world::{Explorer, InteractKind, Interactable, Solids, entrance_pose};
+
+pub const EYE_HEIGHT: f32 = 1.7;
+const RADIUS: f32 = 0.3;
+const WALK_SPEED: f32 = 7.5;
+const SPRINT_MULT: f32 = 2.0;
+const MOUSE_SENSITIVITY: f32 = 0.0025;
+const REACH: f32 = 6.0;
+
+pub struct PlayerPlugin;
+
+impl Plugin for PlayerPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<LookTarget>()
+            .init_resource::<Preview>()
+            .add_systems(Startup, spawn_player)
+            .add_systems(
+                Update,
+                (
+                    cursor_grab,
+                    mouse_look,
+                    movement,
+                    hotkeys,
+                    find_look_target,
+                    interact,
+                    highlight_target,
+                )
+                    .chain()
+                    .in_set(PlayerSystems)
+                    .before(crate::world::WorldSystems),
+            );
+    }
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PlayerSystems;
+
+#[derive(Component, Default)]
+pub struct Player {
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl Player {
+    fn set_pose(&mut self, tf: &mut Transform, pos: Vec3, yaw: f32) {
+        self.yaw = yaw;
+        self.pitch = 0.0;
+        tf.translation = pos;
+        tf.rotation = Quat::from_euler(EulerRot::YXZ, yaw, 0.0, 0.0);
+    }
+}
+
+/// The interactable the crosshair is currently on.
+#[derive(Resource, Default)]
+pub struct LookTarget(pub Option<Entity>);
+
+/// The file currently shown in the preview panel.
+#[derive(Resource, Default)]
+pub struct Preview(pub Option<(PathBuf, String)>);
+
+fn spawn_player(mut commands: Commands) {
+    let (pos, yaw) = entrance_pose(Place::IDENTITY);
+    commands.spawn((
+        Player { yaw, pitch: 0.0 },
+        Camera3d::default(),
+        Projection::Perspective(PerspectiveProjection {
+            fov: 75f32.to_radians(),
+            ..default()
+        }),
+        Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
+        DistanceFog {
+            color: Color::srgb(0.02, 0.02, 0.03),
+            falloff: FogFalloff::Linear {
+                start: 18.0,
+                end: 38.0,
+            },
+            ..default()
+        },
+    ));
+}
+
+fn cursor_grab(
+    mut cursor: Single<&mut CursorOptions, With<PrimaryWindow>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+) {
+    if mouse.just_pressed(MouseButton::Left) && cursor.grab_mode == CursorGrabMode::None {
+        cursor.grab_mode = CursorGrabMode::Locked;
+        cursor.visible = false;
+    }
+    if keys.just_pressed(KeyCode::Escape) {
+        cursor.grab_mode = CursorGrabMode::None;
+        cursor.visible = true;
+    }
+}
+
+fn mouse_look(
+    motion: Res<AccumulatedMouseMotion>,
+    cursor: Single<&CursorOptions, With<PrimaryWindow>>,
+    mut player: Single<(&mut Transform, &mut Player)>,
+) {
+    if cursor.grab_mode == CursorGrabMode::None || motion.delta == Vec2::ZERO {
+        return;
+    }
+    let (tf, p) = &mut *player;
+    p.yaw -= motion.delta.x * MOUSE_SENSITIVITY;
+    p.pitch = (p.pitch - motion.delta.y * MOUSE_SENSITIVITY).clamp(-1.54, 1.54);
+    tf.rotation = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, 0.0);
+}
+
+fn movement(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    solids: Query<&Solids>,
+    mut player: Single<(&mut Transform, &Player)>,
+) {
+    let (tf, p) = &mut *player;
+
+    let forward = Vec3::new(-p.yaw.sin(), 0.0, -p.yaw.cos());
+    let right = Vec3::new(-forward.z, 0.0, forward.x);
+    let mut dir = Vec3::ZERO;
+    if keys.any_pressed([KeyCode::KeyW, KeyCode::ArrowUp]) {
+        dir += forward;
+    }
+    if keys.any_pressed([KeyCode::KeyS, KeyCode::ArrowDown]) {
+        dir -= forward;
+    }
+    if keys.any_pressed([KeyCode::KeyD, KeyCode::ArrowRight]) {
+        dir += right;
+    }
+    if keys.any_pressed([KeyCode::KeyA, KeyCode::ArrowLeft]) {
+        dir -= right;
+    }
+
+    let mut speed = WALK_SPEED;
+    if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
+        speed *= SPRINT_MULT;
+    }
+    // Clamp the timestep so a slow frame can't tunnel through a wall.
+    let dt = time.delta_secs().min(1.0 / 30.0);
+    let mut pos = tf.translation + dir.normalize_or_zero() * speed * dt;
+    pos.y = EYE_HEIGHT;
+
+    // Push the player out of anything solid (two passes handle corners).
+    for _ in 0..2 {
+        for s in solids.iter().flat_map(|s| s.0.iter()) {
+            if s.min.y > EYE_HEIGHT {
+                continue;
+            }
+            let min = s.min.xz() - RADIUS;
+            let max = s.max.xz() + RADIUS;
+            let xz = pos.xz();
+            if xz.x > min.x && xz.x < max.x && xz.y > min.y && xz.y < max.y {
+                let pushes = [
+                    (xz.x - min.x, Vec2::new(min.x, xz.y)),
+                    (max.x - xz.x, Vec2::new(max.x, xz.y)),
+                    (xz.y - min.y, Vec2::new(xz.x, min.y)),
+                    (max.y - xz.y, Vec2::new(xz.x, max.y)),
+                ];
+                let (_, out) = pushes
+                    .into_iter()
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .unwrap();
+                pos.x = out.x;
+                pos.z = out.y;
+            }
+        }
+    }
+    tf.translation = pos;
+}
+
+fn hotkeys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut explorer: ResMut<Explorer>,
+    mut preview: ResMut<Preview>,
+    mut player: Single<(&mut Transform, &mut Player)>,
+) {
+    let (tf, p) = &mut *player;
+
+    if keys.just_pressed(KeyCode::KeyQ) {
+        preview.0 = None;
+    }
+
+    // Shortcut: step back out into the parent room.
+    if keys.just_pressed(KeyCode::Backspace) {
+        let cur = explorer.current.clone();
+        if let (Some(parent), Some(cur_place)) = (cur.parent(), explorer.places.get(&cur).copied())
+            && explorer.places.contains_key(parent)
+        {
+            let pos = cur_place.apply(Vec3::new(0.0, EYE_HEIGHT, CORRIDOR_LEN + 1.2));
+            p.set_pose(tf, pos, cur_place.yaw() + PI);
+            explorer.set_current(parent.to_path_buf());
+        }
+    }
+
+    if keys.just_pressed(KeyCode::KeyH) {
+        explorer.show_hidden = !explorer.show_hidden;
+        explorer.reload();
+    }
+
+    if keys.just_pressed(KeyCode::KeyR) {
+        explorer.reload();
+    }
+
+    if keys.just_pressed(KeyCode::Home)
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let home = PathBuf::from(home);
+        explorer.restart(home.canonicalize().unwrap_or(home));
+        let (pos, yaw) = entrance_pose(Place::IDENTITY);
+        p.set_pose(tf, pos, yaw);
+        preview.0 = None;
+    }
+}
+
+/// Ray / axis-aligned box intersection; returns the distance along the ray.
+fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
+    let inv = dir.recip();
+    let t1 = (min - origin) * inv;
+    let t2 = (max - origin) * inv;
+    let tmin = t1.min(t2).max_element();
+    let tmax = t1.max(t2).min_element();
+    (tmax >= tmin.max(0.0)).then_some(tmin.max(0.0))
+}
+
+fn find_look_target(
+    camera: Single<&Transform, With<Player>>,
+    items: Query<(Entity, &Interactable)>,
+    mut target: ResMut<LookTarget>,
+) {
+    let origin = camera.translation;
+    let dir = camera.forward().as_vec3();
+    target.0 = items
+        .iter()
+        .filter(|(_, i)| i.bounds.distance_xz(origin) <= REACH)
+        .filter_map(|(e, i)| ray_aabb(origin, dir, i.bounds.min, i.bounds.max).map(|t| (e, t)))
+        .filter(|(_, t)| *t <= REACH)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(e, _)| e);
+}
+
+fn interact(
+    keys: Res<ButtonInput<KeyCode>>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    cursor: Single<&CursorOptions, With<PrimaryWindow>>,
+    target: Res<LookTarget>,
+    items: Query<&Interactable>,
+    mut preview: ResMut<Preview>,
+) {
+    // The click that captures the mouse should not also open a book.
+    let clicked = mouse.just_pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
+    if !(clicked || keys.any_just_pressed([KeyCode::KeyE, KeyCode::Enter])) {
+        return;
+    }
+    let Some(item) = target.0.and_then(|e| items.get(e).ok()) else {
+        return;
+    };
+    if item.kind != InteractKind::Book {
+        return;
+    }
+    let entry = &item.entry;
+    let already_open = preview.0.as_ref().is_some_and(|(p, _)| *p == entry.path);
+    preview.0 = if already_open {
+        None
+    } else if entry.kind == EntryKind::File {
+        Some((entry.path.clone(), fsread::preview(&entry.path)))
+    } else {
+        Some((
+            entry.path.clone(),
+            "<special file (device, socket, pipe or broken link) - not read>".into(),
+        ))
+    };
+}
+
+fn highlight_target(mut gizmos: Gizmos, target: Res<LookTarget>, items: Query<&Interactable>) {
+    if let Some(item) = target.0.and_then(|e| items.get(e).ok())
+        && item.kind == InteractKind::Book
+    {
+        let b = item.bounds;
+        let tf = Transform::from_translation(b.center()).with_scale(b.half() * 2.0 + 0.01);
+        gizmos.cube(tf, Color::srgb(1.0, 0.95, 0.4));
+    }
+}

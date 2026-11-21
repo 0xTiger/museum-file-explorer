@@ -1,0 +1,618 @@
+//! Pure layout computation: turns a directory listing into a library room.
+//!
+//! Coordinate system of a room ("local" space):
+//! * the origin is the centre of the entrance doorway, on the floor;
+//! * the room interior spans `x ∈ [-width/2, width/2]`, `z ∈ [-depth, 0]`;
+//! * the entrance corridor (leading back to the parent room) spans
+//!   `z ∈ [0, CORRIDOR_LEN]`.
+//!
+//! Subdirectories become doorways on the north (-z), east (+x) and west (-x)
+//! walls, each leading through a corridor to the child room. The layout rules
+//! guarantee that a room, its parent and all its children never overlap, so
+//! the world can be generated on the fly as the player walks around.
+//!
+//! Small leaf directories (no subfolders, few files) become a labelled
+//! bookcase in the parent room instead of a room of their own.
+
+use std::collections::HashSet;
+use std::f32::consts::FRAC_PI_2;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+
+use bevy::prelude::*;
+
+use crate::fsread::{self, EntryKind, FsEntry};
+
+pub const WALL_T: f32 = 0.3;
+pub const ROOM_H: f32 = 4.2;
+pub const DOOR_W: f32 = 1.8;
+pub const DOOR_H: f32 = 2.5;
+pub const CORRIDOR_LEN: f32 = 3.0;
+/// Rooms are at most this wide, so children always fit into their slots.
+pub const MAX_ROOM_W: f32 = 12.0;
+const MIN_ROOM_W: f32 = 8.0;
+/// Spacing of doorways along the east/west walls.
+const SIDE_SLOT: f32 = MAX_ROOM_W + 1.5;
+const SIDE_MARGIN: f32 = 1.0;
+
+/// Free space just inside the entrance.
+const ENTRY_ZONE: f32 = 2.5;
+const ROW_PITCH: f32 = 2.7;
+const SIDE_AISLE: f32 = 1.7;
+
+pub const UNIT_W: f32 = 1.2;
+pub const UNIT_D: f32 = 0.5;
+pub const UNIT_H: f32 = 2.1;
+pub const SHELF_YS: [f32; 4] = [1.58, 1.08, 0.58, 0.08];
+pub const BOARD_T: f32 = 0.03;
+const BOOK_SPAN: f32 = UNIT_W / 2.0 - 0.05;
+
+/// A leaf directory with at most this many files becomes a bookcase.
+const SHELF_DIR_MAX_FILES: usize = 40;
+const MAX_BOOKS: usize = 900;
+const MAX_CHILD_ROOMS: usize = 150;
+
+/// A rigid placement restricted to quarter-turn rotations about +Y, so world
+/// space boxes stay axis-aligned and composition is exact.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub pos: Vec3,
+    pub quarter: i32,
+}
+
+impl Place {
+    pub const IDENTITY: Place = Place {
+        pos: Vec3::ZERO,
+        quarter: 0,
+    };
+
+    /// Same convention as `Quat::from_rotation_y(quarter * 90°)`.
+    pub fn rotate(quarter: i32, v: Vec3) -> Vec3 {
+        match quarter.rem_euclid(4) {
+            0 => v,
+            1 => Vec3::new(v.z, v.y, -v.x),
+            2 => Vec3::new(-v.x, v.y, -v.z),
+            _ => Vec3::new(-v.z, v.y, v.x),
+        }
+    }
+
+    pub fn apply(&self, v: Vec3) -> Vec3 {
+        self.pos + Self::rotate(self.quarter, v)
+    }
+
+    pub fn compose(&self, child: Place) -> Place {
+        Place {
+            pos: self.apply(child.pos),
+            quarter: (self.quarter + child.quarter).rem_euclid(4),
+        }
+    }
+
+    pub fn inverse(&self) -> Place {
+        Place {
+            pos: -Self::rotate(-self.quarter, self.pos),
+            quarter: (-self.quarter).rem_euclid(4),
+        }
+    }
+
+    pub fn yaw(&self) -> f32 {
+        self.quarter as f32 * FRAC_PI_2
+    }
+
+    pub fn transform(&self) -> Transform {
+        Transform::from_translation(self.pos).with_rotation(Quat::from_rotation_y(self.yaw()))
+    }
+
+    /// Maps a local axis-aligned box (min, max) into world space.
+    pub fn aabb(&self, min: Vec3, max: Vec3) -> Aabb {
+        let a = self.apply(min);
+        let b = self.apply(max);
+        Aabb {
+            min: a.min(b),
+            max: a.max(b),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Aabb {
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Aabb {
+    pub fn center(&self) -> Vec3 {
+        (self.min + self.max) / 2.0
+    }
+    pub fn half(&self) -> Vec3 {
+        (self.max - self.min) / 2.0
+    }
+    pub fn contains_xz(&self, p: Vec3) -> bool {
+        p.x >= self.min.x && p.x <= self.max.x && p.z >= self.min.z && p.z <= self.max.z
+    }
+    pub fn distance_xz(&self, p: Vec3) -> f32 {
+        let dx = (self.min.x - p.x).max(p.x - self.max.x).max(0.0);
+        let dz = (self.min.z - p.z).max(p.z - self.max.z).max(0.0);
+        (dx * dx + dz * dz).sqrt()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wall {
+    North,
+    East,
+    West,
+}
+
+pub struct Door {
+    pub entry: FsEntry,
+    pub wall: Wall,
+    /// Centre of the doorway on the inner wall surface (local).
+    pub point: Vec3,
+    /// Direction from this room through the doorway (local).
+    pub outward: Vec3,
+    /// Placement of the child room relative to this room.
+    pub child_place: Place,
+}
+
+pub struct Unit {
+    /// Centre of the bookcase footprint on the floor (local).
+    pub center: Vec3,
+    pub label: Option<String>,
+}
+
+pub struct Book {
+    pub entry: FsEntry,
+    /// Local centre and full size.
+    pub center: Vec3,
+    pub size: Vec3,
+}
+
+pub struct RoomLayout {
+    pub path: PathBuf,
+    pub width: f32,
+    pub depth: f32,
+    pub has_entrance: bool,
+    pub doors: Vec<Door>,
+    pub units: Vec<Unit>,
+    pub books: Vec<Book>,
+    pub shelf_dirs: usize,
+    pub books_not_shown: usize,
+    pub rooms_not_shown: usize,
+    pub error: Option<String>,
+}
+
+impl RoomLayout {
+    /// Interior plus the entrance corridor, in local space.
+    pub fn walkable_local(&self) -> [(Vec3, Vec3); 2] {
+        [
+            (
+                Vec3::new(-self.width / 2.0, 0.0, -self.depth),
+                Vec3::new(self.width / 2.0, ROOM_H, 0.0),
+            ),
+            (
+                Vec3::new(-DOOR_W / 2.0, 0.0, 0.0),
+                Vec3::new(DOOR_W / 2.0, DOOR_H, CORRIDOR_LEN),
+            ),
+        ]
+    }
+
+    /// Whole footprint including walls and corridor, in local space.
+    pub fn footprint_local(&self) -> (Vec3, Vec3) {
+        (
+            Vec3::new(-self.width / 2.0 - WALL_T, 0.0, -self.depth - WALL_T),
+            Vec3::new(
+                self.width / 2.0 + WALL_T,
+                ROOM_H,
+                if self.has_entrance { CORRIDOR_LEN } else { WALL_T },
+            ),
+        )
+    }
+
+    pub fn door_to(&self, child: &Path) -> Option<&Door> {
+        self.doors.iter().find(|d| d.entry.path == child)
+    }
+}
+
+fn hash01(s: &str, salt: u64) -> f32 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    salt.hash(&mut h);
+    s.hash(&mut h);
+    (h.finish() % 10_000) as f32 / 10_000.0
+}
+
+fn book_size(e: &FsEntry) -> Vec3 {
+    let thickness = (0.03 + 0.012 * ((e.size as f32) + 1.0).log10()).min(0.14);
+    let height = 0.26 + 0.12 * hash01(&e.name, 1);
+    let depth = 0.18 + 0.05 * hash01(&e.name, 2);
+    Vec3::new(thickness, height, depth)
+}
+
+/// Books laid out within one bookcase, in bookcase-local coordinates.
+struct UnitFill {
+    label: Option<String>,
+    books: Vec<(FsEntry, Vec3, Vec3)>,
+    face: usize,
+    shelf: usize,
+    cursor: f32,
+}
+
+impl UnitFill {
+    fn new(label: Option<String>) -> Self {
+        UnitFill {
+            label,
+            books: Vec::new(),
+            face: 0,
+            shelf: 0,
+            cursor: -BOOK_SPAN,
+        }
+    }
+
+    /// Tries to place a book; returns false when the bookcase is full.
+    fn push(&mut self, entry: &FsEntry) -> bool {
+        let size = book_size(entry);
+        loop {
+            if self.face >= 2 {
+                return false;
+            }
+            if self.cursor + size.x <= BOOK_SPAN {
+                break;
+            }
+            self.cursor = -BOOK_SPAN;
+            self.shelf += 1;
+            if self.shelf >= SHELF_YS.len() {
+                self.shelf = 0;
+                self.face += 1;
+            }
+        }
+        let y = SHELF_YS[self.shelf] + BOARD_T / 2.0 + size.y / 2.0;
+        let sign = if self.face == 0 { 1.0 } else { -1.0 };
+        let z = sign * (0.02 + size.z / 2.0);
+        let center = Vec3::new(self.cursor + size.x / 2.0, y, z);
+        self.books.push((entry.clone(), center, size));
+        self.cursor += size.x + 0.004;
+        true
+    }
+}
+
+enum Child {
+    Room(FsEntry),
+    Shelf(FsEntry, Vec<FsEntry>),
+}
+
+fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> Child {
+    let mut e = e.clone();
+    match fsread::list_dir(&e.path, show_hidden, always_show) {
+        Ok(children) => {
+            e.child_count = Some(children.len());
+            let leaf = children.iter().all(|c| c.kind != EntryKind::Dir);
+            if leaf && children.len() <= SHELF_DIR_MAX_FILES && !always_show.contains(&e.path) {
+                Child::Shelf(e, children)
+            } else {
+                Child::Room(e)
+            }
+        }
+        // Unreadable directories become (empty) rooms that show the error.
+        Err(_) => Child::Room(e),
+    }
+}
+
+pub fn compute(
+    path: &Path,
+    show_hidden: bool,
+    always_show: &HashSet<PathBuf>,
+) -> RoomLayout {
+    let has_entrance = path.parent().is_some();
+
+    let (entries, error) = match fsread::list_dir(path, show_hidden, always_show) {
+        Ok(e) => (e, None),
+        Err(e) => (Vec::new(), Some(e.to_string())),
+    };
+
+    let mut rooms = Vec::new();
+    let mut shelves = Vec::new();
+    let mut files = Vec::new();
+    for e in &entries {
+        match e.kind {
+            EntryKind::Dir => match classify(e, show_hidden, always_show) {
+                Child::Room(r) => rooms.push(r),
+                Child::Shelf(d, f) => shelves.push((d, f)),
+            },
+            _ => files.push(e.clone()),
+        }
+    }
+
+    // Keep forced rooms (ancestors of the start directory) when truncating.
+    let mut rooms_not_shown = 0;
+    if rooms.len() > MAX_CHILD_ROOMS {
+        let (forced, normal): (Vec<_>, Vec<_>) =
+            rooms.into_iter().partition(|r| always_show.contains(&r.path));
+        let keep = MAX_CHILD_ROOMS.saturating_sub(forced.len());
+        rooms_not_shown = normal.len().saturating_sub(keep);
+        rooms = normal.into_iter().take(keep).chain(forced).collect();
+        rooms.sort_by_key(|r| r.name.to_lowercase());
+    }
+
+    // Fill bookcases: loose files first, then one or more cases per shelf-directory.
+    let mut fills: Vec<UnitFill> = Vec::new();
+    let mut placed = 0usize;
+    let mut not_shown = 0usize;
+    let groups = std::iter::once((None, files)).chain(
+        shelves
+            .iter()
+            .map(|(d, f)| (Some(format!("{}/", d.name)), f.clone())),
+    );
+    for (label, group) in groups {
+        if label.is_none() && group.is_empty() {
+            continue;
+        }
+        fills.push(UnitFill::new(label.clone()));
+        for f in &group {
+            if placed >= MAX_BOOKS {
+                not_shown += 1;
+                continue;
+            }
+            if !fills.last_mut().unwrap().push(f) {
+                fills.push(UnitFill::new(label.clone()));
+                fills.last_mut().unwrap().push(f);
+            }
+            placed += 1;
+        }
+    }
+
+    let width = if fills.len() <= 8 {
+        MIN_ROOM_W
+    } else {
+        MAX_ROOM_W
+    };
+    let per_row = (((width - 2.0 * SIDE_AISLE) / UNIT_W).floor() as usize).max(1);
+    let rows = fills.len().div_ceil(per_row);
+
+    let (north, sides) = match rooms.split_first() {
+        Some((n, rest)) => (Some(n.clone()), rest.to_vec()),
+        None => (None, Vec::new()),
+    };
+    let east_count = sides.len().div_ceil(2);
+
+    let depth = (ENTRY_ZONE + rows as f32 * ROW_PITCH + 1.5)
+        .max(east_count as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN)
+        .max(8.0);
+
+    // Bookcases.
+    let mut units = Vec::new();
+    let mut books = Vec::new();
+    let row_w = per_row as f32 * UNIT_W;
+    for (i, fill) in fills.into_iter().enumerate() {
+        let row = i / per_row;
+        let col = i % per_row;
+        let center = Vec3::new(
+            -row_w / 2.0 + UNIT_W * (col as f32 + 0.5),
+            0.0,
+            -(ENTRY_ZONE + UNIT_D / 2.0 + row as f32 * ROW_PITCH),
+        );
+        for (entry, c, size) in fill.books {
+            books.push(Book {
+                entry,
+                center: center + c,
+                size,
+            });
+        }
+        units.push(Unit {
+            center,
+            label: fill.label,
+        });
+    }
+
+    // Doorways.
+    let mut doors = Vec::new();
+    if let Some(n) = north {
+        let point = Vec3::new(0.0, 0.0, -depth);
+        doors.push(Door {
+            entry: n,
+            wall: Wall::North,
+            point,
+            outward: Vec3::NEG_Z,
+            child_place: Place {
+                pos: point + Vec3::NEG_Z * CORRIDOR_LEN,
+                quarter: 0,
+            },
+        });
+    }
+    for (i, e) in sides.into_iter().enumerate() {
+        let slot = i / 2;
+        let z = -(SIDE_MARGIN + SIDE_SLOT * (slot as f32 + 0.5));
+        let (wall, outward, quarter) = if i % 2 == 0 {
+            (Wall::East, Vec3::X, 3)
+        } else {
+            (Wall::West, Vec3::NEG_X, 1)
+        };
+        let point = Vec3::new(outward.x * width / 2.0, 0.0, z);
+        doors.push(Door {
+            entry: e,
+            wall,
+            point,
+            outward,
+            child_place: Place {
+                pos: point + outward * CORRIDOR_LEN,
+                quarter,
+            },
+        });
+    }
+
+    RoomLayout {
+        path: path.to_path_buf(),
+        width,
+        depth,
+        has_entrance,
+        doors,
+        units,
+        books,
+        shelf_dirs: shelves.len(),
+        books_not_shown: not_shown,
+        rooms_not_shown,
+        error,
+    }
+}
+
+/// Hue (degrees) for a file type. Common types get hand-picked colours,
+/// everything else a stable hue derived from the extension.
+fn ext_hue(ext: &str) -> Option<f32> {
+    let h = match ext {
+        "" => return None,
+        "rs" => 22.0,
+        "py" => 210.0,
+        "js" | "mjs" | "cjs" => 52.0,
+        "ts" | "tsx" => 200.0,
+        "jsx" => 190.0,
+        "c" | "h" => 230.0,
+        "cpp" | "hpp" | "cc" => 250.0,
+        "go" => 185.0,
+        "java" | "kt" => 15.0,
+        "rb" => 355.0,
+        "sh" | "bash" | "zsh" | "fish" => 100.0,
+        "html" | "htm" => 12.0,
+        "css" | "scss" => 280.0,
+        "md" | "rst" => 40.0,
+        "txt" => 60.0,
+        "pdf" => 0.0,
+        "json" => 75.0,
+        "toml" => 32.0,
+        "yaml" | "yml" => 160.0,
+        "lock" => 300.0,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" => 320.0,
+        "mp3" | "wav" | "flac" | "ogg" => 270.0,
+        "mp4" | "mkv" | "webm" | "mov" => 290.0,
+        "zip" | "tar" | "gz" | "xz" | "zst" | "7z" => 28.0,
+        other => hash01(other, 7) * 360.0,
+    };
+    Some(h)
+}
+
+/// Book colour key: (hue in 5° steps, saturation bucket 0..=7).
+/// Newer files are vivid, older ones faded.
+pub fn book_color_key(e: &FsEntry) -> (u16, u8) {
+    let ext = Path::new(&e.name)
+        .extension()
+        .map(|x| x.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let hue = if e.kind == EntryKind::Other {
+        0.0
+    } else {
+        ext_hue(&ext).unwrap_or(30.0)
+    };
+    let age_days = e
+        .modified
+        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok())
+        .map_or(3650.0, |d| d.as_secs_f32() / 86400.0);
+    // 0 = modified just now, 1 = ten years or older (log scale).
+    let age_t = ((age_days + 1.0).log10() / 3651f32.log10()).clamp(0.0, 1.0);
+    let mut bucket = ((1.0 - age_t) * 7.0).round() as u8;
+    if ext.is_empty() || e.kind == EntryKind::Other {
+        bucket = bucket.min(2);
+    }
+    (((hue / 5.0).round() as u16) % 72, bucket)
+}
+
+pub fn book_color(key: (u16, u8)) -> Color {
+    let hue = key.0 as f32 * 5.0;
+    let fresh = key.1 as f32 / 7.0;
+    let saturation = 0.06 + 0.84 * fresh;
+    // Old books are faded: paler as well as greyer.
+    let lightness = 0.62 - 0.17 * fresh;
+    Color::hsl(hue, saturation, lightness)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn overlaps(a: &Aabb, b: &Aabb) -> bool {
+        let eps = 1e-3;
+        a.min.x < b.max.x - eps
+            && b.min.x < a.max.x - eps
+            && a.min.z < b.max.z - eps
+            && b.min.z < a.max.z - eps
+    }
+
+    /// Room interior plus its walls (without the entrance corridor).
+    fn body(l: &RoomLayout, place: Place) -> Aabb {
+        let h = l.width / 2.0 + WALL_T;
+        place.aabb(Vec3::new(-h, 0.0, -l.depth - WALL_T), Vec3::new(h, ROOM_H, WALL_T))
+    }
+
+    /// The entrance corridor including its side walls.
+    fn corridor(place: Place) -> Aabb {
+        let h = DOOR_W / 2.0 + WALL_T;
+        place.aabb(Vec3::new(-h, 0.0, 0.0), Vec3::new(h, DOOR_H, CORRIDOR_LEN))
+    }
+
+    #[test]
+    fn place_inverse_and_compose() {
+        let p = Place { pos: Vec3::new(3.0, 0.0, -7.0), quarter: 3 };
+        let q = Place { pos: Vec3::new(-1.0, 0.0, 2.5), quarter: 1 };
+        let v = Vec3::new(0.3, 1.0, -2.0);
+        assert!(p.compose(p.inverse()).apply(v).abs_diff_eq(v, 1e-5));
+        assert!(p.compose(q).apply(v).abs_diff_eq(p.apply(q.apply(v)), 1e-5));
+        // Quarter turns must agree with Bevy's rotation convention.
+        for k in 0..4 {
+            let quat = Quat::from_rotation_y(k as f32 * FRAC_PI_2);
+            assert!(Place::rotate(k, v).abs_diff_eq(quat * v, 1e-5));
+        }
+    }
+
+    /// The streaming world relies on a room, its parent and its children
+    /// never overlapping. Check that on real (read-only) directories.
+    #[test]
+    fn room_parent_and_children_do_not_overlap() {
+        let mut dirs: Vec<PathBuf> = vec!["/usr".into(), "/usr/share".into(), "/etc".into()];
+        dirs.extend(std::env::current_dir().unwrap().ancestors().map(Path::to_path_buf));
+        let always = HashSet::new();
+        for dir in dirs.iter().filter(|d| d.is_dir()) {
+            let room = compute(dir, false, &always);
+            // (name, body, corridor, index of the room the corridor connects to)
+            let mut rooms = vec![(dir.clone(), body(&room, Place::IDENTITY), None)];
+            for d in &room.doors {
+                let child = compute(&d.entry.path, false, &always);
+                rooms.push((
+                    d.entry.path.clone(),
+                    body(&child, d.child_place),
+                    Some((corridor(d.child_place), 0)),
+                ));
+            }
+            if let Some(parent) = dir.parent() {
+                let pl = compute(parent, false, &always);
+                if let Some(d) = pl.door_to(dir) {
+                    let place = d.child_place.inverse();
+                    let idx = rooms.len();
+                    rooms.push((parent.to_path_buf(), body(&pl, place), None));
+                    // The current room's corridor joins it to the parent.
+                    rooms[0].2 = Some((corridor(Place::IDENTITY), idx));
+                }
+            }
+            for i in 0..rooms.len() {
+                for j in 0..rooms.len() {
+                    if i == j {
+                        continue;
+                    }
+                    assert!(
+                        i > j || !overlaps(&rooms[i].1, &rooms[j].1),
+                        "{:?}: room {:?} overlaps room {:?}",
+                        dir,
+                        rooms[i].0,
+                        rooms[j].0
+                    );
+                    if let Some((c, joined)) = rooms[i].2
+                        && j != joined
+                    {
+                        assert!(
+                            !overlaps(&c, &rooms[j].1),
+                            "{:?}: corridor of {:?} overlaps room {:?}",
+                            dir,
+                            rooms[i].0,
+                            rooms[j].0
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
