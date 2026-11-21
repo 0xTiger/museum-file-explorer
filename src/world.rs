@@ -498,45 +498,46 @@ fn spawn_room(
         );
     }
 
-    // Bookcases.
+    // Bookcases. Pieces are described in the unit's own frame (front = +z)
+    // and rotated into room space.
     for u in &l.units {
-        let c = u.center;
         let hu = UNIT_W / 2.0;
-        let hd = UNIT_D / 2.0;
+        let hd = u.kind.depth() / 2.0;
+        let h = u.kind.height();
+        let piece = |b: &mut Builder, min: Vec3, max: Vec3| {
+            let (p0, p1) = (u.place.apply(min), u.place.apply(max));
+            b.block(p0.min(p1), p0.max(p1), &wood, false);
+        };
         for s in [-1.0, 1.0] {
-            b.block(
-                c + Vec3::new(s * hu - 0.02, 0.0, -hd),
-                c + Vec3::new(s * hu + 0.02, UNIT_H, hd),
-                &wood,
-                false,
+            piece(
+                &mut b,
+                Vec3::new(s * hu - 0.02, 0.0, -hd),
+                Vec3::new(s * hu + 0.02, h, hd),
             );
         }
-        b.block(
-            c + Vec3::new(-hu, UNIT_H - 0.04, -hd),
-            c + Vec3::new(hu, UNIT_H, hd),
-            &wood,
-            false,
-        );
-        b.block(
-            c + Vec3::new(-hu, 0.0, -0.012),
-            c + Vec3::new(hu, UNIT_H, 0.012),
-            &wood,
-            false,
-        );
-        for y in SHELF_YS {
-            b.block(
-                c + Vec3::new(-hu, y - BOARD_T / 2.0, -hd),
-                c + Vec3::new(hu, y + BOARD_T / 2.0, hd),
-                &wood,
-                false,
+        piece(&mut b, Vec3::new(-hu, h - 0.04, -hd), Vec3::new(hu, h, hd));
+        match u.kind {
+            UnitKind::Freestanding => {
+                piece(&mut b, Vec3::new(-hu, 0.0, -0.012), Vec3::new(hu, h, 0.012));
+            }
+            UnitKind::Wall => {
+                piece(&mut b, Vec3::new(-hu, 0.0, -hd), Vec3::new(hu, h, -hd + 0.024));
+            }
+        }
+        for &y in u.kind.shelves() {
+            piece(
+                &mut b,
+                Vec3::new(-hu, y - BOARD_T / 2.0, -hd),
+                Vec3::new(hu, y + BOARD_T / 2.0, hd),
             );
         }
-        b.solids.push(place.aabb(
-            c + Vec3::new(-hu - 0.02, 0.0, -hd),
-            c + Vec3::new(hu + 0.02, UNIT_H, hd),
-        ));
+        let (p0, p1) = (
+            u.place.apply(Vec3::new(-hu - 0.02, 0.0, -hd)),
+            u.place.apply(Vec3::new(hu + 0.02, h, hd)),
+        );
+        b.solids.push(place.aabb(p0.min(p1), p0.max(p1)));
         if let Some(label) = &u.label {
-            b.label(c + Vec3::Y * (UNIT_H + 0.25), label.clone());
+            b.label(u.place.pos + Vec3::Y * (h + 0.25), label.clone());
         }
     }
 

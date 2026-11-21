@@ -41,14 +41,15 @@ const ROW_PITCH: f32 = 2.7;
 const SIDE_AISLE: f32 = 1.7;
 
 pub const UNIT_W: f32 = 1.2;
-pub const UNIT_D: f32 = 0.5;
-pub const UNIT_H: f32 = 2.1;
-pub const SHELF_YS: [f32; 4] = [1.58, 1.08, 0.58, 0.08];
 pub const BOARD_T: f32 = 0.03;
 const BOOK_SPAN: f32 = UNIT_W / 2.0 - 0.05;
+/// Free space kept on each side of a doorway when lining walls with bookcases.
+const DOOR_CLEARANCE: f32 = 0.35;
 
-/// A leaf directory with at most this many files becomes a bookcase.
-const SHELF_DIR_MAX_FILES: usize = 40;
+/// A folder becomes a bookcase (instead of a room) if it has at most this
+/// many files, counting files in its subfolders, provided those subfolders
+/// contain no further folders.
+const SHELF_DIR_MAX_FILES: usize = 60;
 const MAX_BOOKS: usize = 900;
 const MAX_CHILD_ROOMS: usize = 150;
 
@@ -154,9 +155,50 @@ pub struct Door {
     pub child_place: Place,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitKind {
+    /// Double-sided bookcase standing in a row in the middle of the room.
+    Freestanding,
+    /// Tall single-sided bookcase against a wall.
+    Wall,
+}
+
+impl UnitKind {
+    pub fn depth(self) -> f32 {
+        match self {
+            UnitKind::Freestanding => 0.5,
+            UnitKind::Wall => 0.34,
+        }
+    }
+
+    pub fn height(self) -> f32 {
+        match self {
+            UnitKind::Freestanding => 2.1,
+            UnitKind::Wall => 3.1,
+        }
+    }
+
+    /// Shelf board heights, in the order they are filled with books.
+    pub fn shelves(self) -> &'static [f32] {
+        match self {
+            UnitKind::Freestanding => &[1.58, 1.08, 0.58, 0.08],
+            UnitKind::Wall => &[1.58, 1.08, 2.08, 0.58, 2.58, 0.08],
+        }
+    }
+
+    fn faces(self) -> usize {
+        match self {
+            UnitKind::Freestanding => 2,
+            UnitKind::Wall => 1,
+        }
+    }
+}
+
 pub struct Unit {
-    /// Centre of the bookcase footprint on the floor (local).
-    pub center: Vec3,
+    pub kind: UnitKind,
+    /// Centre of the footprint on the floor, in room space. The unit's own
+    /// +z axis is its front (for wall units, pointing into the room).
+    pub place: Place,
     pub label: Option<String>,
 }
 
@@ -229,7 +271,7 @@ fn book_size(e: &FsEntry) -> Vec3 {
 
 /// Books laid out within one bookcase, in bookcase-local coordinates.
 struct UnitFill {
-    label: Option<String>,
+    kind: UnitKind,
     books: Vec<(FsEntry, Vec3, Vec3)>,
     face: usize,
     shelf: usize,
@@ -237,9 +279,9 @@ struct UnitFill {
 }
 
 impl UnitFill {
-    fn new(label: Option<String>) -> Self {
+    fn new(kind: UnitKind) -> Self {
         UnitFill {
-            label,
+            kind,
             books: Vec::new(),
             face: 0,
             shelf: 0,
@@ -250,8 +292,9 @@ impl UnitFill {
     /// Tries to place a book; returns false when the bookcase is full.
     fn push(&mut self, entry: &FsEntry) -> bool {
         let size = book_size(entry);
+        let shelves = self.kind.shelves();
         loop {
-            if self.face >= 2 {
+            if self.face >= self.kind.faces() {
                 return false;
             }
             if self.cursor + size.x <= BOOK_SPAN {
@@ -259,19 +302,163 @@ impl UnitFill {
             }
             self.cursor = -BOOK_SPAN;
             self.shelf += 1;
-            if self.shelf >= SHELF_YS.len() {
+            if self.shelf >= shelves.len() {
                 self.shelf = 0;
                 self.face += 1;
             }
         }
-        let y = SHELF_YS[self.shelf] + BOARD_T / 2.0 + size.y / 2.0;
-        let sign = if self.face == 0 { 1.0 } else { -1.0 };
-        let z = sign * (0.02 + size.z / 2.0);
+        let y = shelves[self.shelf] + BOARD_T / 2.0 + size.y / 2.0;
+        let z = match self.kind {
+            // Books stand against the central divider, on either face.
+            UnitKind::Freestanding => {
+                let sign = if self.face == 0 { 1.0 } else { -1.0 };
+                sign * (0.02 + size.z / 2.0)
+            }
+            // Books stand against the back panel.
+            UnitKind::Wall => -self.kind.depth() / 2.0 + 0.03 + size.z / 2.0,
+        };
         let center = Vec3::new(self.cursor + size.x / 2.0, y, z);
         self.books.push((entry.clone(), center, size));
         self.cursor += size.x + 0.004;
         true
     }
+}
+
+/// Splits `[from, to]` around the given cut intervals and returns the centres
+/// of as many bookcases as fit in each free stretch (centred in the stretch).
+fn cases_along(from: f32, to: f32, cuts: &[(f32, f32)]) -> Vec<f32> {
+    let mut cuts = cuts.to_vec();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut free = Vec::new();
+    let mut start = from;
+    for (c0, c1) in cuts {
+        free.push((start, c0.min(to)));
+        start = start.max(c1);
+    }
+    free.push((start, to));
+
+    let mut out = Vec::new();
+    for (a, b) in free {
+        let len = b - a;
+        if len < UNIT_W {
+            continue;
+        }
+        let n = (len / UNIT_W).floor() as usize;
+        let first = a + (len - n as f32 * UNIT_W) / 2.0 + UNIT_W / 2.0;
+        out.extend((0..n).map(|i| first + i as f32 * UNIT_W));
+    }
+    out
+}
+
+/// Where the doorways are, before the room depth is known.
+struct DoorPlan {
+    entrance: bool,
+    north: bool,
+    east_z: Vec<f32>,
+    west_z: Vec<f32>,
+}
+
+fn door_cut(center: f32) -> (f32, f32) {
+    let h = DOOR_W / 2.0 + DOOR_CLEARANCE;
+    (center - h, center + h)
+}
+
+/// All bookcase slots for a room: wall units (nearest the entrance first),
+/// then `rows` rows of freestanding units.
+fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<(UnitKind, Place)> {
+    let hw = width / 2.0;
+    let wd = UnitKind::Wall.depth();
+    let mut wall = Vec::new();
+
+    let entrance_cut: Vec<_> = doors.entrance.then(|| door_cut(0.0)).into_iter().collect();
+    let north_cut: Vec<_> = doors.north.then(|| door_cut(0.0)).into_iter().collect();
+    let east_cuts: Vec<_> = doors.east_z.iter().map(|z| door_cut(*z)).collect();
+    let west_cuts: Vec<_> = doors.west_z.iter().map(|z| door_cut(*z)).collect();
+
+    // The end walls run the full width; the side walls stop short of the
+    // corners so the units never overlap there.
+    for x in cases_along(-hw, hw, &entrance_cut) {
+        wall.push(Place { pos: Vec3::new(x, 0.0, -wd / 2.0), quarter: 2 });
+    }
+    for z in cases_along(-depth + wd, -wd, &east_cuts) {
+        wall.push(Place { pos: Vec3::new(hw - wd / 2.0, 0.0, z), quarter: 3 });
+    }
+    for z in cases_along(-depth + wd, -wd, &west_cuts) {
+        wall.push(Place { pos: Vec3::new(-hw + wd / 2.0, 0.0, z), quarter: 1 });
+    }
+    for x in cases_along(-hw, hw, &north_cut) {
+        wall.push(Place { pos: Vec3::new(x, 0.0, -depth + wd / 2.0), quarter: 0 });
+    }
+    // Fill the walls starting near the entrance and working inwards.
+    wall.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
+
+    let mut slots: Vec<_> = wall.into_iter().map(|p| (UnitKind::Wall, p)).collect();
+    let per_row = units_per_row(width);
+    let row_w = per_row as f32 * UNIT_W;
+    for row in 0..rows {
+        for col in 0..per_row {
+            let pos = Vec3::new(
+                -row_w / 2.0 + UNIT_W * (col as f32 + 0.5),
+                0.0,
+                -(ENTRY_ZONE + UnitKind::Freestanding.depth() / 2.0 + row as f32 * ROW_PITCH),
+            );
+            slots.push((UnitKind::Freestanding, Place { pos, quarter: 0 }));
+        }
+    }
+    slots
+}
+
+fn units_per_row(width: f32) -> usize {
+    (((width - 2.0 * SIDE_AISLE) / UNIT_W).floor() as usize).max(1)
+}
+
+/// Puts each group of books into consecutive bookcases, each group starting
+/// on a fresh one. Returns `None` if there are not enough slots. Unused wall
+/// slots are kept as empty bookcases; unused freestanding slots are dropped.
+fn fill_slots(
+    groups: &[(Option<String>, Vec<FsEntry>)],
+    slots: &[(UnitKind, Place)],
+) -> Option<(Vec<Unit>, Vec<Book>)> {
+    let mut units = Vec::new();
+    let mut books = Vec::new();
+    let mut next = 0;
+
+    let mut finish = |fill: UnitFill, place: Place, label: Option<String>, books: &mut Vec<Book>| {
+        for (entry, c, size) in fill.books {
+            books.push(Book {
+                entry,
+                center: place.apply(c),
+                size: Place::rotate(place.quarter, size).abs(),
+            });
+        }
+        units.push(Unit {
+            kind: fill.kind,
+            place,
+            label,
+        });
+    };
+
+    for (label, group) in groups {
+        let &(kind, place) = slots.get(next)?;
+        next += 1;
+        let mut current = (UnitFill::new(kind), place);
+        for f in group {
+            if !current.0.push(f) {
+                let &(kind, place) = slots.get(next)?;
+                next += 1;
+                let full = std::mem::replace(&mut current, (UnitFill::new(kind), place));
+                finish(full.0, full.1, label.clone(), &mut books);
+                current.0.push(f);
+            }
+        }
+        finish(current.0, current.1, label.clone(), &mut books);
+    }
+    for &(kind, place) in &slots[next.min(slots.len())..] {
+        if kind == UnitKind::Wall {
+            finish(UnitFill::new(kind), place, None, &mut books);
+        }
+    }
+    Some((units, books))
 }
 
 enum Child {
@@ -281,19 +468,45 @@ enum Child {
 
 fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> Child {
     let mut e = e.clone();
-    match fsread::list_dir(&e.path, show_hidden, always_show) {
-        Ok(children) => {
-            e.child_count = Some(children.len());
-            let leaf = children.iter().all(|c| c.kind != EntryKind::Dir);
-            if leaf && children.len() <= SHELF_DIR_MAX_FILES && !always_show.contains(&e.path) {
-                Child::Shelf(e, children)
-            } else {
-                Child::Room(e)
-            }
-        }
-        // Unreadable directories become (empty) rooms that show the error.
-        Err(_) => Child::Room(e),
+    // Unreadable directories become (empty) rooms that show the error.
+    let Ok(children) = fsread::list_dir(&e.path, show_hidden, always_show) else {
+        return Child::Room(e);
+    };
+    e.child_count = Some(children.len());
+    if always_show.contains(&e.path) {
+        return Child::Room(e);
     }
+
+    let mut top_files = Vec::new();
+    let mut sub_files = Vec::new();
+    for c in &children {
+        if top_files.len() + sub_files.len() > SHELF_DIR_MAX_FILES {
+            return Child::Room(e);
+        }
+        if c.kind != EntryKind::Dir {
+            top_files.push(c.clone());
+            continue;
+        }
+        // One level of subfolders is fine, as long as they hold only files.
+        if always_show.contains(&c.path) {
+            return Child::Room(e);
+        }
+        let Ok(sub) = fsread::list_dir(&c.path, show_hidden, always_show) else {
+            return Child::Room(e);
+        };
+        if sub.iter().any(|s| s.kind == EntryKind::Dir) {
+            return Child::Room(e);
+        }
+        sub_files.extend(sub.into_iter().map(|mut s| {
+            s.name = format!("{}/{}", c.name, s.name);
+            s
+        }));
+    }
+    if top_files.len() + sub_files.len() > SHELF_DIR_MAX_FILES {
+        return Child::Room(e);
+    }
+    top_files.extend(sub_files);
+    Child::Shelf(e, top_files)
 }
 
 pub fn compute(
@@ -332,75 +545,60 @@ pub fn compute(
         rooms.sort_by_key(|r| r.name.to_lowercase());
     }
 
-    // Fill bookcases: loose files first, then one or more cases per shelf-directory.
-    let mut fills: Vec<UnitFill> = Vec::new();
+    // Book groups: loose files first, then one group per bookcase-folder.
+    let mut groups: Vec<(Option<String>, Vec<FsEntry>)> = Vec::new();
     let mut placed = 0usize;
     let mut not_shown = 0usize;
-    let groups = std::iter::once((None, files)).chain(
+    let all = std::iter::once((None, files)).chain(
         shelves
             .iter()
             .map(|(d, f)| (Some(format!("{}/", d.name)), f.clone())),
     );
-    for (label, group) in groups {
+    for (label, group) in all {
         if label.is_none() && group.is_empty() {
             continue;
         }
-        fills.push(UnitFill::new(label.clone()));
-        for f in &group {
-            if placed >= MAX_BOOKS {
-                not_shown += 1;
-                continue;
-            }
-            if !fills.last_mut().unwrap().push(f) {
-                fills.push(UnitFill::new(label.clone()));
-                fills.last_mut().unwrap().push(f);
-            }
-            placed += 1;
-        }
+        let room_left = MAX_BOOKS.saturating_sub(placed);
+        not_shown += group.len().saturating_sub(room_left);
+        let group: Vec<_> = group.into_iter().take(room_left).collect();
+        placed += group.len();
+        groups.push((label, group));
     }
-
-    let width = if fills.len() <= 8 {
-        MIN_ROOM_W
-    } else {
-        MAX_ROOM_W
-    };
-    let per_row = (((width - 2.0 * SIDE_AISLE) / UNIT_W).floor() as usize).max(1);
-    let rows = fills.len().div_ceil(per_row);
 
     let (north, sides) = match rooms.split_first() {
         Some((n, rest)) => (Some(n.clone()), rest.to_vec()),
         None => (None, Vec::new()),
     };
-    let east_count = sides.len().div_ceil(2);
+    let side_z = |slot: usize| -(SIDE_MARGIN + SIDE_SLOT * (slot as f32 + 0.5));
+    let plan = DoorPlan {
+        entrance: has_entrance,
+        north: north.is_some(),
+        east_z: (0..sides.len()).step_by(2).map(|i| side_z(i / 2)).collect(),
+        west_z: (1..sides.len()).step_by(2).map(|i| side_z(i / 2)).collect(),
+    };
+    let min_depth = (plan.east_z.len() as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN).max(8.0);
 
-    let depth = (ENTRY_ZONE + rows as f32 * ROW_PITCH + 1.5)
-        .max(east_count as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN)
-        .max(8.0);
-
-    // Bookcases.
-    let mut units = Vec::new();
-    let mut books = Vec::new();
-    let row_w = per_row as f32 * UNIT_W;
-    for (i, fill) in fills.into_iter().enumerate() {
-        let row = i / per_row;
-        let col = i % per_row;
-        let center = Vec3::new(
-            -row_w / 2.0 + UNIT_W * (col as f32 + 0.5),
-            0.0,
-            -(ENTRY_ZONE + UNIT_D / 2.0 + row as f32 * ROW_PITCH),
-        );
-        for (entry, c, size) in fill.books {
-            books.push(Book {
-                entry,
-                center: center + c,
-                size,
-            });
-        }
-        units.push(Unit {
-            center,
-            label: fill.label,
-        });
+    // Use the wall bookcases first and add freestanding rows (making the room
+    // deeper, and wider if it needs many rows) only when they run out.
+    let arrange = |width: f32| {
+        (0usize..)
+            .find_map(|rows| {
+                let depth = if rows == 0 {
+                    min_depth
+                } else {
+                    (ENTRY_ZONE + rows as f32 * ROW_PITCH + 1.5).max(min_depth)
+                };
+                let slots = bookcase_slots(width, depth, rows, &plan);
+                fill_slots(&groups, &slots).map(|(u, b)| (rows, depth, u, b))
+            })
+            .unwrap()
+    };
+    let (mut width, mut arranged) = (MIN_ROOM_W, arrange(MIN_ROOM_W));
+    if arranged.0 > 2 {
+        width = MAX_ROOM_W;
+        arranged = arrange(MAX_ROOM_W);
     }
+    let (_, depth, units, books) = arranged;
 
     // Doorways.
     let mut doors = Vec::new();
@@ -418,8 +616,7 @@ pub fn compute(
         });
     }
     for (i, e) in sides.into_iter().enumerate() {
-        let slot = i / 2;
-        let z = -(SIDE_MARGIN + SIDE_SLOT * (slot as f32 + 0.5));
+        let z = side_z(i / 2);
         let (wall, outward, quarter) = if i % 2 == 0 {
             (Wall::East, Vec3::X, 3)
         } else {
@@ -612,6 +809,65 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn unit_box(u: &Unit) -> Aabb {
+        let half = Vec3::new(UNIT_W / 2.0, 0.0, u.kind.depth() / 2.0);
+        let a = u.place.apply(-half);
+        let b = u.place.apply(half + Vec3::Y * u.kind.height());
+        Aabb { min: a.min(b), max: a.max(b) }
+    }
+
+    /// Bookcases must stay inside the room, never overlap each other, and
+    /// leave every doorway (and the approach to it) clear.
+    #[test]
+    fn bookcases_fit_and_keep_doorways_clear() {
+        let mut dirs: Vec<PathBuf> = vec!["/usr".into(), "/usr/share".into(), "/etc".into()];
+        dirs.extend(std::env::current_dir().unwrap().ancestors().map(Path::to_path_buf));
+        let always = HashSet::new();
+        for dir in dirs.iter().filter(|d| d.is_dir()) {
+            let l = compute(dir, false, &always);
+            let hw = l.width / 2.0;
+            let boxes: Vec<Aabb> = l.units.iter().map(unit_box).collect();
+
+            // A 1 m deep zone in front of each doorway, door-width wide.
+            let mut approaches = vec![];
+            if l.has_entrance {
+                approaches.push(Aabb {
+                    min: Vec3::new(-DOOR_W / 2.0, 0.0, -1.0),
+                    max: Vec3::new(DOOR_W / 2.0, DOOR_H, 0.0),
+                });
+            }
+            for d in &l.doors {
+                let side = Vec3::new(d.outward.z, 0.0, -d.outward.x).abs();
+                let a = d.point + side * DOOR_W / 2.0;
+                let b = d.point - side * DOOR_W / 2.0 - d.outward * 1.0 + Vec3::Y * DOOR_H;
+                approaches.push(Aabb { min: a.min(b), max: a.max(b) });
+            }
+
+            for (i, b) in boxes.iter().enumerate() {
+                let eps = 1e-3;
+                assert!(
+                    b.min.x >= -hw - eps && b.max.x <= hw + eps && b.min.z >= -l.depth - eps && b.max.z <= eps,
+                    "{dir:?}: bookcase {i} outside room"
+                );
+                for (j, o) in boxes.iter().enumerate().skip(i + 1) {
+                    assert!(!overlaps(b, o), "{dir:?}: bookcases {i} and {j} overlap");
+                }
+                for a in &approaches {
+                    assert!(!overlaps(b, a), "{dir:?}: bookcase {i} blocks a doorway");
+                }
+            }
+            // Every book sits inside some bookcase.
+            for book in &l.books {
+                let c = book.center;
+                assert!(
+                    boxes.iter().any(|b| c.cmpge(b.min).all() && c.cmple(b.max).all()),
+                    "{dir:?}: book {:?} is not in a bookcase",
+                    book.entry.name
+                );
             }
         }
     }
