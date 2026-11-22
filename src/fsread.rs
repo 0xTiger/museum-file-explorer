@@ -148,6 +148,35 @@ pub fn preview(path: &Path) -> String {
     }
 }
 
+/// Image files larger than this are not previewed.
+pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether a file name has an image extension we can preview.
+pub fn is_image(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico" | "tga" | "qoi"
+            | "pnm" | "pbm" | "pgm" | "ppm"
+    )
+}
+
+/// Reads a whole file (opened read-only), refusing files larger than `max`.
+pub fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    File::open(path)?.take(max + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max {
+        return Err(io::Error::other(format!(
+            "file is larger than {}",
+            human_size(max)
+        )));
+    }
+    Ok(buf)
+}
+
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 6] = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
     let mut v = bytes as f64;

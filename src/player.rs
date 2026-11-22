@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::fsread::{self, EntryKind};
+use crate::imageview::ImagePreview;
 use crate::layout::{CORRIDOR_LEN, Place};
 use crate::world::{Explorer, InteractKind, Interactable, Solids, entrance_pose};
 
@@ -257,6 +258,7 @@ fn interact(
     target: Res<LookTarget>,
     items: Query<&Interactable>,
     mut preview: ResMut<Preview>,
+    mut image: ResMut<ImagePreview>,
 ) {
     // The click that captures the mouse should not also open a book.
     let clicked = mouse.just_pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
@@ -273,6 +275,9 @@ fn interact(
     let already_open = preview.0.as_ref().is_some_and(|(p, _)| *p == entry.path);
     preview.0 = if already_open {
         None
+    } else if entry.kind == EntryKind::File && fsread::is_image(&entry.name) {
+        image.start(entry.path.clone());
+        Some((entry.path.clone(), "loading image...".into()))
     } else if entry.kind == EntryKind::File {
         Some((entry.path.clone(), fsread::preview(&entry.path)))
     } else {

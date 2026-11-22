@@ -4,6 +4,7 @@
 use bevy::prelude::*;
 
 use crate::fsread::{self, EntryKind};
+use crate::imageview::ImagePreview;
 use crate::player::{LookTarget, Player, Preview};
 use crate::world::{Explorer, InteractKind, Interactable, WorldLabel};
 
@@ -18,12 +19,22 @@ impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, setup_hud).add_systems(
             Update,
-            (update_labels, update_path_text, update_target_text, update_preview)
+            (
+                update_labels,
+                update_path_text,
+                update_target_text,
+                update_preview,
+                update_preview_image,
+            )
+                .in_set(HudSystems)
                 .after(crate::player::PlayerSystems)
                 .after(crate::world::WorldSystems),
         );
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct HudSystems;
 
 #[derive(Component)]
 struct PathText;
@@ -35,6 +46,8 @@ struct PreviewPanel;
 struct PreviewTitle;
 #[derive(Component)]
 struct PreviewBody;
+#[derive(Component)]
+struct PreviewImage;
 
 fn panel_bg() -> BackgroundColor {
     BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.65))
@@ -153,6 +166,7 @@ fn setup_hud(mut commands: Commands) {
                 TextFont::from_font_size(16.0),
                 TextColor(Color::srgb(1.0, 0.85, 0.4)),
             ));
+            p.spawn((PreviewImage, ImageNode::default(), Node::default(), Visibility::Hidden));
             p.spawn((
                 PreviewBody,
                 Text::new(""),
@@ -275,5 +289,27 @@ fn update_preview(
             **panel = Visibility::Inherited;
         }
         None => **panel = Visibility::Hidden,
+    }
+}
+
+fn update_preview_image(
+    view: Res<ImagePreview>,
+    image: Single<(&mut ImageNode, &mut Node, &mut Visibility), With<PreviewImage>>,
+) {
+    if !view.is_changed() {
+        return;
+    }
+    let (mut node_image, mut node, mut vis) = image.into_inner();
+    match &view.shown {
+        Some((handle, size)) => {
+            node_image.image = handle.clone();
+            node.width = Val::Px(size.x);
+            node.height = Val::Px(size.y);
+            *vis = Visibility::Inherited;
+        }
+        None => {
+            node_image.image = Handle::default();
+            *vis = Visibility::Hidden;
+        }
     }
 }

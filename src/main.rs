@@ -8,6 +8,7 @@
 
 mod fsread;
 mod hud;
+mod imageview;
 mod layout;
 mod player;
 mod world;
@@ -36,6 +37,11 @@ fn main() {
             ..default()
         }))
         .insert_resource(Explorer::new(start))
-        .add_plugins((world::WorldPlugin, player::PlayerPlugin, hud::HudPlugin))
+        .add_plugins((
+            world::WorldPlugin,
+            player::PlayerPlugin,
+            hud::HudPlugin,
+            imageview::ImageViewPlugin,
+        ))
         .run();
 }

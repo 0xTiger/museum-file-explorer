@@ -21,6 +21,11 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "tonemapping_luts",
 ] }
 
+# Image decoding for book previews. Same version Bevy already depends on.
+image = { version = "0.25", default-features = false, features = [
+    "png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "tga", "qoi", "pnm",
+] }
+
 [profile.dev]
 opt-level = 1
 
