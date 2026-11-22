@@ -389,8 +389,16 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
     for x in cases_along(-hw, hw, &north_cut) {
         wall.push(Place { pos: Vec3::new(x, 0.0, -depth + wd / 2.0), quarter: 0 });
     }
-    // Fill the walls starting near the entrance and working inwards.
-    wall.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
+    let has_child_rooms = doors.north || !doors.east_z.is_empty() || !doors.west_z.is_empty();
+    if has_child_rooms {
+        // Fill the walls starting near the entrance and working inwards.
+        wall.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
+    } else {
+        // No doorways to walk on to: start with the wall facing the entrance,
+        // so the books are in view without turning around, and work back
+        // towards the entrance.
+        wall.sort_by(|a, b| a.pos.z.total_cmp(&b.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
+    }
 
     let mut slots: Vec<_> = wall.into_iter().map(|p| (UnitKind::Wall, p)).collect();
     let per_row = units_per_row(width);
