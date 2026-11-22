@@ -49,7 +49,7 @@ const DOOR_CLEARANCE: f32 = 0.35;
 /// A folder becomes a bookcase (instead of a room) if it has at most this
 /// many files, counting files in its subfolders, provided those subfolders
 /// contain no further folders.
-const SHELF_DIR_MAX_FILES: usize = 60;
+const SHELF_DIR_MAX_FILES: usize = 300;
 const MAX_BOOKS: usize = 900;
 const MAX_CHILD_ROOMS: usize = 150;
 
