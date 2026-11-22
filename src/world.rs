@@ -1,13 +1,25 @@
 //! Streams library rooms in and out around the player.
 //!
-//! At any moment the "known" rooms are the room the player is in, its parent
-//! and its children. Their placements are derived from the layout rules, so
-//! they never overlap. Known rooms near the player get spawned as geometry,
-//! and far or no-longer-known rooms are despawned.
+//! Rooms are cells connected by doorways (portals). The "known" rooms are
+//! those reachable from the room the player is in by walking through
+//! doorways that are all within `DESPAWN_DIST` of the player, in any
+//! direction: children, the parent, siblings, grandchildren and so on.
+//! Placements are derived from the layout rules by chaining doorways; rooms
+//! far apart in the tree may overlap, which is ignored. Known rooms reached
+//! through doorways within `SPAWN_DIST` get spawned as geometry, and rooms
+//! that are no longer known are despawned.
 //!
-//! Children of the current room are built with their ground floor only:
-//! children on neighbouring floors of a multi-floor room are stacked above
-//! each other, and a tall child would otherwise reach into the one above.
+//! Each frame, the doorways are followed from the current room again, this
+//! time narrowing the visible part of the screen at each doorway, and only
+//! the rooms seen this way are drawn. A room's entrance corridor is a cell of
+//! its own between two doorways (one in the parent's wall, one in the
+//! room's), so a doorway seen at a slant shows the corridor but not the room
+//! behind it.
+//!
+//! Only the current room and its ancestors are built with all their floors;
+//! other rooms get their ground floor only: children on neighbouring floors
+//! of a multi-floor room are stacked above each other, and a tall child
+//! would otherwise reach into the one above.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,6 +36,16 @@ use crate::player::{EYE_HEIGHT, Player};
 const SPAWN_DIST: f32 = 28.0;
 const DESPAWN_DIST: f32 = 40.0;
 const SPAWNS_PER_FRAME: usize = 2;
+/// Directory listings read per frame while exploring the known rooms.
+const LAYOUTS_PER_FRAME: usize = 2;
+/// Most rooms known at once.
+const MAX_ROOMS: usize = 64;
+/// Most doorways followed in a row when deciding what is visible (two per
+/// room: either end of its corridor).
+const MAX_PORTAL_DEPTH: usize = 16;
+/// Closer than this to a doorway, it doesn't narrow the view: the camera is
+/// (nearly) in it, where projecting it is unreliable.
+const PORTAL_NEAR: f32 = 0.5;
 const ENTRY_NOTE_Z: f32 = 1.5;
 /// Width of a door frame's side posts.
 const FRAME_W: f32 = 0.14;
@@ -34,12 +56,14 @@ pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, setup_assets).add_systems(
-            Update,
-            (detect_current, refresh_known, stream_rooms)
-                .chain()
-                .in_set(WorldSystems),
-        );
+        app.init_resource::<VisibleRooms>()
+            .add_systems(Startup, setup_assets)
+            .add_systems(
+                Update,
+                (detect_current, refresh_known, stream_rooms, cull_rooms)
+                    .chain()
+                    .in_set(WorldSystems),
+            );
     }
 }
 
@@ -55,12 +79,125 @@ pub struct Explorer {
     always_show: HashSet<PathBuf>,
     /// World placement of every known room.
     pub places: HashMap<PathBuf, Place>,
+    /// For each known room, the distance from the player to the furthest
+    /// doorway on the way there from the current room.
+    dists: HashMap<PathBuf, f32>,
+    /// Doorways leading out of each known room and corridor.
+    portals: HashMap<Cell, Vec<Portal>>,
     layouts: HashMap<PathBuf, Arc<RoomLayout>>,
-    /// Spawned rooms and the number of floors they were built with.
-    spawned: HashMap<PathBuf, (Entity, usize)>,
-    dirty: bool,
+    spawned: HashMap<PathBuf, Spawned>,
     despawn_all: bool,
 }
+
+/// A spawned room's entities and the number of floors it was built with.
+struct Spawned {
+    root: Entity,
+    /// Parent of the room's meshes, hidden when the room can't be seen.
+    meshes: Entity,
+    /// Parent of the entrance corridor's meshes, likewise.
+    corridor: Entity,
+    /// Parent of the room's lights.
+    lights: Entity,
+    floors: usize,
+}
+
+/// A space the camera can see through doorways: a room, or the entrance
+/// corridor leading into it from its parent.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Cell {
+    Room(PathBuf),
+    Corridor(PathBuf),
+}
+
+impl Cell {
+    fn path(&self) -> &Path {
+        match self {
+            Cell::Room(p) | Cell::Corridor(p) => p,
+        }
+    }
+}
+
+/// A doorway between two cells, as seen from one of them.
+struct Portal {
+    /// The cell on the other side.
+    to: Cell,
+    /// World-space corners of the opening, on a wall's inner surface.
+    corners: [Vec3; 4],
+    /// Normal pointing back into the cell the doorway leads out of.
+    inward: Vec3,
+}
+
+impl Portal {
+    fn bounds(&self) -> Aabb {
+        corners_aabb(&self.corners)
+    }
+}
+
+fn corners_aabb(corners: &[Vec3]) -> Aabb {
+    let (min, max) = corners
+        .iter()
+        .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), c| (lo.min(*c), hi.max(*c)));
+    Aabb { min, max }
+}
+
+/// World-space corners of a doorway centred at `p` (local, on the floor) in a
+/// wall facing along `normal` (local), in a room placed at `place`.
+fn doorway_corners(place: Place, p: Vec3, normal: Vec3) -> [Vec3; 4] {
+    let side = Vec3::new(normal.z, 0.0, -normal.x) * (DOOR_W / 2.0);
+    let up = Vec3::Y * DOOR_H;
+    [p - side, p + side, p + side + up, p - side + up].map(|c| place.apply(c))
+}
+
+/// Records the doorways between a parent room and the child behind `door`:
+/// the one in the parent's wall, between the parent and the child's
+/// corridor, and the child's own entrance, between the corridor and the
+/// child. Returns the distance from `pos` to the parent's doorway.
+fn link_child(
+    portals: &mut HashMap<Cell, Vec<Portal>>,
+    parent: &Path,
+    parent_place: Place,
+    door: &Door,
+    pos: Vec3,
+) -> f32 {
+    let child = &door.entry.path;
+    let child_place = parent_place.compose(door.child_place);
+    let (room, corridor) = (Cell::Room(child.clone()), Cell::Corridor(child.clone()));
+    let mut add = |a: Cell, b: Cell, corners: [Vec3; 4], into_a: Vec3| {
+        portals.entry(a.clone()).or_default().push(Portal {
+            to: b.clone(),
+            corners,
+            inward: into_a,
+        });
+        portals.entry(b).or_default().push(Portal {
+            to: a,
+            corners,
+            inward: -into_a,
+        });
+    };
+    let outer = doorway_corners(parent_place, door.point, door.outward);
+    let outward = Place::rotate(parent_place.quarter, door.outward);
+    add(Cell::Room(parent.to_path_buf()), corridor.clone(), outer, -outward);
+    // The child's entrance is at its local origin, facing +z (into the corridor).
+    let inner = doorway_corners(child_place, Vec3::ZERO, Vec3::Z);
+    let into_corridor = Place::rotate(child_place.quarter, Vec3::Z);
+    add(corridor, room, inner, into_corridor);
+    corners_aabb(&outer).distance(pos)
+}
+
+/// On the root of the current room and its parent and children. Rooms
+/// further away may overlap the current one (see the module docs), so only
+/// these collide, carry the player, can be looked at and become current.
+#[derive(Component)]
+pub struct Nearby;
+
+/// Whether `path` is the current room `cur`, its parent or a child.
+fn is_nearby(cur: &Path, path: &Path) -> bool {
+    path == cur || cur.parent() == Some(path) || path.parent() == Some(cur)
+}
+
+/// Rooms the camera can currently see into.
+#[derive(Resource, Default)]
+pub struct VisibleRooms(pub HashSet<PathBuf>);
 
 impl Explorer {
     pub fn new(start: PathBuf) -> Self {
@@ -69,9 +206,10 @@ impl Explorer {
             show_hidden: false,
             always_show: HashSet::new(),
             places: HashMap::new(),
+            dists: HashMap::new(),
+            portals: HashMap::new(),
             layouts: HashMap::new(),
             spawned: HashMap::new(),
-            dirty: true,
             despawn_all: false,
         };
         e.restart(start);
@@ -91,7 +229,6 @@ impl Explorer {
     pub fn reload(&mut self) {
         self.layouts.clear();
         self.despawn_all = true;
-        self.dirty = true;
     }
 
     pub fn layout(&mut self, path: &Path) -> Arc<RoomLayout> {
@@ -109,18 +246,15 @@ impl Explorer {
 
     /// Floors a known room should be built with (see the module docs).
     fn floors_for(&self, path: &Path, l: &RoomLayout) -> usize {
-        if path.parent() == Some(self.current.as_path()) {
-            1
-        } else {
+        if self.current.starts_with(path) {
             l.floors
+        } else {
+            1
         }
     }
 
     pub fn set_current(&mut self, path: PathBuf) {
-        if self.current != path {
-            self.current = path;
-            self.dirty = true;
-        }
+        self.current = path;
     }
 }
 
@@ -210,11 +344,6 @@ fn room_walkable(l: &RoomLayout, place: Place, floors: usize) -> [Aabb; 2] {
     l.walkable_local(floors).map(|(a, b)| place.aabb(a, b))
 }
 
-fn room_footprint(l: &RoomLayout, place: Place, floors: usize) -> Aabb {
-    let (a, b) = l.footprint_local(floors);
-    place.aabb(a, b)
-}
-
 fn feet(player: &Transform) -> Vec3 {
     player.translation - Vec3::Y * EYE_HEIGHT
 }
@@ -227,7 +356,7 @@ fn detect_current(mut explorer: ResMut<Explorer>, player: Single<&Transform, Wit
         else {
             return false;
         };
-        let floors = explorer.spawned.get(path).map_or(l.floors, |s| s.1);
+        let floors = explorer.spawned.get(path).map_or(l.floors, |s| s.floors);
         room_walkable(l, *place, floors)
             .iter()
             .any(|b| b.contains_xz(pos) && pos.y >= b.min.y - 0.3 && pos.y < b.max.y)
@@ -238,114 +367,262 @@ fn detect_current(mut explorer: ResMut<Explorer>, player: Single<&Transform, Wit
     let found = explorer
         .places
         .keys()
-        .find(|p| explorer.spawned.contains_key(*p) && inside(&explorer, p))
+        .find(|p| {
+            is_nearby(&explorer.current, p) && explorer.spawned.contains_key(*p) && inside(&explorer, p)
+        })
         .cloned();
     if let Some(p) = found {
         explorer.set_current(p);
     }
 }
 
-/// Recomputes which rooms are known (current, parent, children) and where.
-fn refresh_known(mut explorer: ResMut<Explorer>) {
-    if !explorer.dirty {
-        return;
-    }
-    explorer.dirty = false;
-
+/// Finds the known rooms, nearest first: those reachable from the current
+/// room through doorways within `DESPAWN_DIST` of the player, with their
+/// placements and the doorways between them. The directory listings needed
+/// to look further are read a few per frame.
+fn refresh_known(mut explorer: ResMut<Explorer>, player: Single<&Transform, With<Player>>) {
+    let pos = feet(&player);
+    let explorer = &mut *explorer;
     let cur = explorer.current.clone();
     let cur_place = explorer.places.get(&cur).copied().unwrap_or(Place::IDENTITY);
-    let layout = explorer.layout(&cur);
+    explorer.layout(&cur);
 
     let mut places = HashMap::new();
-    places.insert(cur.clone(), cur_place);
-    for d in &layout.doors {
-        places.insert(d.entry.path.clone(), cur_place.compose(d.child_place));
-    }
-    if let Some(parent) = cur.parent() {
-        let parent_layout = explorer.layout(parent);
-        if let Some(d) = parent_layout.door_to(&cur) {
-            places.insert(
-                parent.to_path_buf(),
-                cur_place.compose(d.child_place.inverse()),
-            );
+    let mut dists = HashMap::new();
+    let mut portals: HashMap<Cell, Vec<Portal>> = HashMap::new();
+    let mut reads = LAYOUTS_PER_FRAME;
+    // Rooms found but not yet visited: (distance, room, placement).
+    let mut frontier = vec![(0.0f32, cur, cur_place)];
+    while places.len() < MAX_ROOMS {
+        let Some(i) = (0..frontier.len()).min_by(|&a, &b| frontier[a].0.total_cmp(&frontier[b].0))
+        else {
+            break;
+        };
+        let (dist, path, place) = frontier.swap_remove(i);
+        places.insert(path.clone(), place);
+        dists.insert(path.clone(), dist);
+
+        let mut layout = |explorer: &mut Explorer, p: &Path| {
+            if let Some(l) = explorer.layouts.get(p) {
+                Some(l.clone())
+            } else if dist < SPAWN_DIST && reads > 0 {
+                reads -= 1;
+                Some(explorer.layout(p))
+            } else {
+                None
+            }
+        };
+        let Some(l) = layout(explorer, &path) else {
+            continue;
+        };
+        let floors = explorer.floors_for(&path, &l);
+        for door in l.doors.iter().filter(|d| d.floor < floors) {
+            let child = &door.entry.path;
+            if !places.contains_key(child) {
+                let d = dist.max(link_child(&mut portals, &path, place, door, pos));
+                if d < DESPAWN_DIST {
+                    frontier.push((d, child.clone(), place.compose(door.child_place)));
+                }
+            }
+        }
+        if let Some(parent) = path.parent().filter(|p| l.has_entrance && !places.contains_key(*p))
+            && let Some(pl) = layout(explorer, parent)
+            && let Some(door) = pl.door_to(&path)
+        {
+            let parent_place = place.compose(door.child_place.inverse());
+            let d = dist.max(link_child(&mut portals, parent, parent_place, door, pos));
+            if d < DESPAWN_DIST {
+                frontier.push((d, parent.to_path_buf(), parent_place));
+            }
         }
     }
     explorer.places = places;
+    explorer.dists = dists;
+    explorer.portals = portals;
 }
 
-#[allow(clippy::too_many_arguments)]
 fn stream_rooms(
     mut commands: Commands,
     mut explorer: ResMut<Explorer>,
     assets: Res<Assets3d>,
     mut meshes: ResMut<Assets<Mesh>>,
-    player: Single<&Transform, With<Player>>,
     labels: Query<(Entity, &WorldLabel)>,
 ) {
-    let pos = feet(&player);
     let explorer = &mut *explorer;
 
-    // Despawn rooms that are gone, far away, built with the wrong number of
-    // floors, or everything after a reload.
+    // Despawn rooms that are no longer known, built with the wrong number
+    // of floors, or everything after a reload.
     let despawn_all = std::mem::take(&mut explorer.despawn_all);
-    let mut gone = Vec::new();
-    for (path, (_, floors)) in &explorer.spawned {
-        let keep = !despawn_all
-            && explorer.places.get(path).is_some_and(|place| {
-                explorer.layouts.get(path).is_some_and(|l| {
-                    *floors == explorer.floors_for(path, l)
-                        && (*path == explorer.current
-                            || room_footprint(l, *place, *floors).distance(pos) < DESPAWN_DIST)
-                })
-            });
-        if !keep {
-            gone.push(path.clone());
+    let gone: HashSet<PathBuf> = explorer
+        .spawned
+        .iter()
+        .filter(|(path, s)| {
+            despawn_all
+                || !explorer.places.contains_key(*path)
+                || explorer
+                    .layouts
+                    .get(*path)
+                    .is_none_or(|l| s.floors != explorer.floors_for(path, l))
+        })
+        .map(|(path, _)| path.clone())
+        .collect();
+    for path in &gone {
+        if let Some(s) = explorer.spawned.remove(path) {
+            commands.entity(s.root).despawn();
         }
     }
-    for path in gone {
-        if let Some((e, _)) = explorer.spawned.remove(&path) {
+    for (e, label) in &labels {
+        if gone.contains(&label.room) {
             commands.entity(e).despawn();
-        }
-        for (e, label) in &labels {
-            if label.room == path {
-                commands.entity(e).despawn();
-            }
         }
     }
 
     // Spawn known rooms close to the player, nearest first.
-    let mut candidates: Vec<(f32, PathBuf, Place)> = explorer
-        .places
+    let mut candidates: Vec<(f32, &PathBuf)> = explorer
+        .dists
         .iter()
-        .filter(|(p, _)| !explorer.spawned.contains_key(*p))
-        .map(|(p, place)| {
-            let d = if *p == explorer.current {
-                0.0
-            } else {
-                match explorer.layouts.get(p) {
-                    Some(l) => room_footprint(l, *place, explorer.floors_for(p, l)).distance(pos),
-                    // Child rooms begin at their entrance corridor.
-                    None => (place.pos.distance(pos) - CORRIDOR_LEN).max(0.0),
-                }
-            };
-            (d, p.clone(), *place)
+        .filter(|(p, d)| {
+            **d < SPAWN_DIST && !explorer.spawned.contains_key(*p) && explorer.layouts.contains_key(*p)
         })
-        .filter(|(d, _, _)| *d < SPAWN_DIST)
+        .map(|(p, d)| (*d, p))
         .collect();
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let chosen: Vec<PathBuf> = candidates
+        .into_iter()
+        .take(SPAWNS_PER_FRAME)
+        .map(|(_, p)| p.clone())
+        .collect();
 
-    for (_, path, place) in candidates.into_iter().take(SPAWNS_PER_FRAME) {
+    for path in chosen {
         let layout = explorer.layout(&path);
         let floors = explorer.floors_for(&path, &layout);
-        let e = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, floors);
-        explorer.spawned.insert(path, (e, floors));
+        let place = explorer.places[&path];
+        let s = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, floors);
+        explorer.spawned.insert(path, s);
     }
+}
+
+/// Shows only the rooms the camera can see into: starting from the current
+/// room, follows each doorway that is in front of the camera, narrowing the
+/// visible screen rectangle to the doorway's on-screen extent, until the
+/// rectangle is empty. Also marks the `Nearby` rooms, whose lights stay on
+/// regardless of view, so lighting doesn't change as you turn.
+fn cull_rooms(
+    mut commands: Commands,
+    explorer: Res<Explorer>,
+    camera: Single<(&Camera, &Transform), With<Player>>,
+    mut visible: ResMut<VisibleRooms>,
+    mut visibility: Query<&mut Visibility>,
+    nearby: Query<Has<Nearby>>,
+) {
+    let (camera, tf) = *camera;
+    let eye = tf.translation;
+    let clip_from_world = camera.clip_from_view() * tf.to_matrix().inverse();
+
+    // Start in the current room, or its corridor if the camera is in that.
+    let cur = explorer.current.as_path();
+    let in_corridor = explorer.cached_layout(cur).zip(explorer.places.get(cur)).is_some_and(
+        |(l, place)| l.has_entrance && room_walkable(l, *place, 1)[1].contains_xz(eye),
+    );
+    let start = if in_corridor {
+        Cell::Corridor(cur.to_path_buf())
+    } else {
+        Cell::Room(cur.to_path_buf())
+    };
+    let mut seen = HashSet::new();
+    let mut stack = vec![(start, Vec2::NEG_ONE, Vec2::ONE, 0)];
+    while let Some((cell, lo, hi, depth)) = stack.pop() {
+        if depth < MAX_PORTAL_DEPTH {
+            for portal in explorer.portals.get(&cell).into_iter().flatten() {
+                if seen.contains(&portal.to) || !explorer.spawned.contains_key(portal.to.path()) {
+                    continue;
+                }
+                let window = if portal.bounds().distance(eye) < PORTAL_NEAR {
+                    Some((lo, hi))
+                } else if (eye - portal.bounds().center()).dot(portal.inward) <= 0.0 {
+                    // Seen from behind.
+                    None
+                } else {
+                    screen_rect(clip_from_world, &portal.corners)
+                        .map(|(a, b)| (a.max(lo), b.min(hi)))
+                };
+                if let Some((a, b)) = window
+                    && a.x < b.x
+                    && a.y < b.y
+                {
+                    stack.push((portal.to.clone(), a, b, depth + 1));
+                }
+            }
+        }
+        seen.insert(cell);
+    }
+
+    let show = |on: bool| if on { Visibility::Inherited } else { Visibility::Hidden };
+    for (path, s) in &explorer.spawned {
+        if let Ok(mut v) = visibility.get_mut(s.meshes) {
+            v.set_if_neq(show(seen.contains(&Cell::Room(path.clone()))));
+        }
+        if let Ok(mut v) = visibility.get_mut(s.corridor) {
+            v.set_if_neq(show(seen.contains(&Cell::Corridor(path.clone()))));
+        }
+        let near = is_nearby(cur, path);
+        if let Ok(mut v) = visibility.get_mut(s.lights) {
+            v.set_if_neq(show(near));
+        }
+        match nearby.get(s.root) {
+            Ok(false) if near => {
+                commands.entity(s.root).insert(Nearby);
+            }
+            Ok(true) if !near => {
+                commands.entity(s.root).remove::<Nearby>();
+            }
+            _ => {}
+        }
+    }
+    let rooms: HashSet<PathBuf> = seen
+        .into_iter()
+        .filter_map(|c| match c {
+            Cell::Room(p) => Some(p),
+            Cell::Corridor(_) => None,
+        })
+        .collect();
+    if visible.0 != rooms {
+        visible.0 = rooms;
+    }
+}
+
+/// Screen extent (NDC min/max) of a convex polygon, clipped against the
+/// camera plane so parts behind the camera don't wrap around. `None` if it
+/// is entirely behind the camera.
+fn screen_rect(clip_from_world: Mat4, corners: &[Vec3; 4]) -> Option<(Vec2, Vec2)> {
+    const MIN_W: f32 = 1e-3;
+    let clip = corners.map(|c| clip_from_world * c.extend(1.0));
+    let (mut lo, mut hi) = (Vec2::MAX, Vec2::MIN);
+    let mut add = |p: Vec4| {
+        let ndc = p.xy() / p.w;
+        lo = lo.min(ndc);
+        hi = hi.max(ndc);
+    };
+    for i in 0..4 {
+        let (a, b) = (clip[i], clip[(i + 1) % 4]);
+        if a.w > MIN_W {
+            add(a);
+        }
+        if (a.w > MIN_W) != (b.w > MIN_W) {
+            add(a.lerp(b, (MIN_W - a.w) / (b.w - a.w)));
+        }
+    }
+    (lo.x <= hi.x).then_some((lo, hi))
 }
 
 /// Collects the pieces of a room before spawning them.
 struct Builder {
     place: Place,
     meshes: Vec<(Transform, Handle<StandardMaterial>)>,
+    /// Boxes of the entrance corridor, drawn separately (see `cull_rooms`).
+    corridor: Vec<(Transform, Handle<StandardMaterial>)>,
+    /// Whether `block` currently adds to `corridor`.
+    in_corridor: bool,
     solids: Vec<Aabb>,
     labels: Vec<(Vec3, String)>,
 }
@@ -357,7 +634,8 @@ impl Builder {
         if size.min_element() <= 0.0 {
             return;
         }
-        self.meshes.push((
+        let target = if self.in_corridor { &mut self.corridor } else { &mut self.meshes };
+        target.push((
             Transform::from_translation((min + max) / 2.0).with_scale(size),
             mat.clone(),
         ));
@@ -516,6 +794,8 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     let mut b = Builder {
         place,
         meshes: Vec::new(),
+        corridor: Vec::new(),
+        in_corridor: false,
         solids: Vec::new(),
         labels: Vec::new(),
     };
@@ -628,6 +908,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         // overlapping them would cause z-fighting.
         let cw = DOOR_W / 2.0;
         let (z0, z1) = (t, CORRIDOR_LEN - t);
+        b.in_corridor = true;
         b.block(
             Vec3::new(-cw - t, -0.1, z0),
             Vec3::new(cw + t, 0.0, z1),
@@ -642,6 +923,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         );
         b.block(Vec3::new(cw, 0.0, z0), Vec3::new(cw + t, DOOR_H, z1), &wall, true);
         b.block(Vec3::new(-cw - t, 0.0, z0), Vec3::new(-cw, DOOR_H, z1), &wall, true);
+        b.in_corridor = false;
         let parent = l
             .path
             .parent()
@@ -753,13 +1035,14 @@ fn spawn_room(
     l: &RoomLayout,
     place: Place,
     floors: usize,
-) -> Entity {
+) -> Spawned {
     let floors = floors.clamp(1, l.floors);
     let (b, lights) = build_room(assets, l, place, floors);
 
     // Spawn everything under one root entity.
     let Builder {
         meshes,
+        corridor,
         solids,
         labels,
         ..
@@ -777,17 +1060,7 @@ fn spawn_room(
     // Merge the static boxes into one mesh per material, and all books into
     // one vertex-coloured mesh: a handful of render entities per room
     // instead of thousands.
-    let mut groups: Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)> = Vec::new();
-    for (tf, mat) in meshes {
-        let i = match groups.iter().position(|(m, _)| *m == mat) {
-            Some(i) => i,
-            None => {
-                groups.push((mat, Vec::new()));
-                groups.len() - 1
-            }
-        };
-        groups[i].1.push((tf, [1.0; 4]));
-    }
+    let mut groups = group_by_material(meshes);
     if !l.books.is_empty() {
         let books = l
             .books
@@ -800,21 +1073,36 @@ fn spawn_room(
         groups.push((assets.book.clone(), books));
     }
 
+    let mut spawn_meshes = |groups: Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)>| {
+        commands
+            .spawn((ChildOf(root), Transform::default(), Visibility::default()))
+            .with_children(|p| {
+                for (mat, boxes) in groups {
+                    p.spawn((Mesh3d(mesh_assets.add(boxes_mesh(&boxes))), MeshMaterial3d(mat)));
+                }
+            })
+            .id()
+    };
+    let meshes = spawn_meshes(groups);
+    let corridor = spawn_meshes(group_by_material(corridor));
+    let lights_root = commands
+        .spawn((ChildOf(root), Transform::default(), Visibility::default()))
+        .with_children(|p| {
+            for light in lights {
+                p.spawn((
+                    PointLight {
+                        color: Color::srgb(1.0, 0.85, 0.65),
+                        intensity: 700_000.0,
+                        range: 16.0,
+                        ..default()
+                    },
+                    Transform::from_translation(light),
+                ));
+            }
+        })
+        .id();
+
     commands.entity(root).with_children(|p| {
-        for (mat, boxes) in groups {
-            p.spawn((Mesh3d(mesh_assets.add(boxes_mesh(&boxes))), MeshMaterial3d(mat)));
-        }
-        for light in lights {
-            p.spawn((
-                PointLight {
-                    color: Color::srgb(1.0, 0.85, 0.65),
-                    intensity: 700_000.0,
-                    range: 16.0,
-                    ..default()
-                },
-                Transform::from_translation(light),
-            ));
-        }
         for book in &l.books {
             p.spawn(Interactable {
                 kind: InteractKind::Book,
@@ -861,7 +1149,27 @@ fn spawn_room(
         ));
     }
 
-    root
+    Spawned {
+        root,
+        meshes,
+        corridor,
+        lights: lights_root,
+        floors,
+    }
+}
+
+/// Boxes grouped by material, each with a white vertex colour.
+fn group_by_material(
+    boxes: Vec<(Transform, Handle<StandardMaterial>)>,
+) -> Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)> {
+    let mut groups: Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)> = Vec::new();
+    for (tf, mat) in boxes {
+        match groups.iter_mut().find(|(m, _)| *m == mat) {
+            Some((_, g)) => g.push((tf, [1.0; 4])),
+            None => groups.push((mat, vec![(tf, [1.0; 4])])),
+        }
+    }
+    groups
 }
 
 /// One mesh made of axis-aligned boxes, each given as a transform of the unit
@@ -996,6 +1304,29 @@ mod tests {
         }
     }
 
+    /// A doorway's screen rectangle: exact in front of the camera, nothing
+    /// behind it, and unbounded towards the side where it passes the camera.
+    #[test]
+    fn screen_rect_clips_at_camera() {
+        // Camera at the origin looking down -z, as Bevy's perspective sets up.
+        let proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1);
+        let quad = |z0: f32, z1: f32, x0: f32, x1: f32| {
+            [
+                Vec3::new(x0, -1.0, z0),
+                Vec3::new(x1, -1.0, z1),
+                Vec3::new(x1, 1.0, z1),
+                Vec3::new(x0, 1.0, z0),
+            ]
+        };
+        let (lo, hi) = screen_rect(proj, &quad(-5.0, -5.0, -1.0, 1.0)).unwrap();
+        assert!(lo.x < 0.0 && hi.x > 0.0 && lo.y < 0.0 && hi.y > 0.0);
+        assert!(hi.x < 1.0 && hi.y < 1.0);
+        assert!(screen_rect(proj, &quad(5.0, 5.0, -1.0, 1.0)).is_none());
+        // A wall to the right running from behind the camera to in front.
+        let (lo, hi) = screen_rect(proj, &quad(2.0, -2.0, 1.0, 1.0)).unwrap();
+        assert!(lo.x > 0.0 && hi.x > 100.0);
+    }
+
     /// Pairs of boxes with a face in the same plane, facing the same way,
     /// overlapping with some area: the renderer can't tell which is in front,
     /// so they flicker ("z-fighting").
@@ -1060,6 +1391,7 @@ mod tests {
         let boxes: Vec<(Vec3, Vec3)> = b
             .meshes
             .iter()
+            .chain(&b.corridor)
             .map(|(tf, _)| (tf.translation - tf.scale / 2.0, tf.translation + tf.scale / 2.0))
             .collect();
         let (hw, t) = (l.width / 2.0, WALL_T);

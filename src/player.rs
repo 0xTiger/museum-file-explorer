@@ -10,7 +10,7 @@ use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use crate::fsread::{self, EntryKind};
 use crate::imageview::ImagePreview;
 use crate::layout::{CORRIDOR_LEN, Place};
-use crate::world::{Explorer, Ground, InteractKind, Interactable, Solids, entrance_pose};
+use crate::world::{Explorer, Ground, InteractKind, Interactable, Nearby, Solids, entrance_pose};
 
 pub const EYE_HEIGHT: f32 = 1.7;
 const RADIUS: f32 = 0.3;
@@ -127,8 +127,9 @@ fn mouse_look(
 fn movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
-    solids: Query<&Solids>,
-    ground: Query<&Ground>,
+    // Only rooms next to the current one: others may overlap it.
+    solids: Query<&Solids, With<Nearby>>,
+    ground: Query<&Ground, With<Nearby>>,
     mut player: Single<(&mut Transform, &Player)>,
 ) {
     let (tf, p) = &mut *player;
@@ -253,15 +254,17 @@ fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
 
 fn find_look_target(
     camera: Single<&Transform, With<Player>>,
-    items: Query<(Entity, &Interactable)>,
+    items: Query<(Entity, &Interactable, &ChildOf)>,
+    nearby: Query<(), With<Nearby>>,
     mut target: ResMut<LookTarget>,
 ) {
     let origin = camera.translation;
     let dir = camera.forward().as_vec3();
     target.0 = items
         .iter()
-        .filter(|(_, i)| i.bounds.distance_xz(origin) <= REACH)
-        .filter_map(|(e, i)| ray_aabb(origin, dir, i.bounds.min, i.bounds.max).map(|t| (e, t)))
+        // Only rooms next to the current one: others may overlap it.
+        .filter(|(_, i, room)| nearby.contains(room.parent()) && i.bounds.distance_xz(origin) <= REACH)
+        .filter_map(|(e, i, _)| ray_aabb(origin, dir, i.bounds.min, i.bounds.max).map(|t| (e, t)))
         .filter(|(_, t)| *t <= REACH)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(e, _)| e);

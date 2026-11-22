@@ -348,19 +348,6 @@ impl RoomLayout {
         ]
     }
 
-    /// Whole footprint including walls and corridor, in local space, when
-    /// built with `floors` floors.
-    pub fn footprint_local(&self, floors: usize) -> (Vec3, Vec3) {
-        (
-            Vec3::new(-self.width / 2.0 - WALL_T, -0.1, -self.depth - WALL_T),
-            Vec3::new(
-                self.width / 2.0 + WALL_T,
-                room_height(floors) + 0.1,
-                if self.has_entrance { CORRIDOR_LEN } else { WALL_T },
-            ),
-        )
-    }
-
     pub fn door_to(&self, child: &Path) -> Option<&Door> {
         self.doors.iter().find(|d| d.entry.path == child)
     }

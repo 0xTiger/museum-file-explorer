@@ -6,7 +6,7 @@ use bevy::prelude::*;
 use crate::fsread::{self, EntryKind};
 use crate::imageview::ImagePreview;
 use crate::player::{LookTarget, Player, Preview};
-use crate::world::{Explorer, InteractKind, Interactable, WorldLabel};
+use crate::world::{Explorer, InteractKind, Interactable, VisibleRooms, WorldLabel};
 
 /// Labels further away than this are hidden.
 const LABEL_RANGE: f32 = 16.0;
@@ -269,6 +269,7 @@ fn setup_hud(mut commands: Commands) {
 
 fn update_labels(
     explorer: Res<Explorer>,
+    visible_rooms: Res<VisibleRooms>,
     camera: Single<(&Camera, &GlobalTransform), With<Player>>,
     mut labels: Query<(
         &WorldLabel,
@@ -296,7 +297,7 @@ fn update_labels(
         let screen = camera.world_to_viewport(cam_tf, label.anchor).ok();
 
         match screen {
-            Some(screen) if in_front && dist < range => {
+            Some(screen) if in_front && dist < range && visible_rooms.0.contains(&label.room) => {
                 // Top-left corner in logical pixels, snapped to whole
                 // physical pixels like the layout would, so text stays crisp.
                 let scale = computed.inverse_scale_factor.recip();
