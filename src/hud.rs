@@ -26,6 +26,7 @@ impl Plugin for HudPlugin {
                 update_preview,
                 update_preview_image,
                 scroll_preview,
+                toggle_help,
             )
                 .in_set(HudSystems)
                 .after(crate::player::PlayerSystems)
@@ -51,6 +52,25 @@ struct PreviewBody;
 struct PreviewImage;
 #[derive(Component)]
 struct PreviewScroll;
+#[derive(Component)]
+struct HelpPanel;
+
+const CONTROLS: &[&str] = &[
+    "Click: capture mouse",
+    "Esc: release mouse",
+    "Mouse: look",
+    "WASD: walk",
+    "Shift: run",
+    "Walk through doorways to enter folders",
+    "Backspace: back to parent room",
+    "E / Click: read book",
+    "Q: close book",
+    "PgUp / PgDn: scroll book",
+    "J: toggle hidden files",
+    "R: reload",
+    "Home: go to $HOME",
+    "H: toggle this help",
+];
 
 /// How far one Page Up / Page Down moves, as a fraction of the visible height.
 const PAGE_FRACTION: f32 = 0.9;
@@ -78,25 +98,65 @@ fn setup_hud(mut commands: Commands) {
         GlobalZIndex(10),
     ));
 
-    // Controls help, bottom-left.
-    commands.spawn((
-        Text::new(
-            "Click: capture mouse    WASD: walk    Shift: run    Mouse: look    Walk through doorways to enter folders\n\
-             E / Click: read book    Q: close book    PgUp / PgDn: scroll book    Backspace: back to parent room\n\
-             H: toggle hidden files    R: reload    Home: $HOME    Esc: release mouse",
-        ),
-        TextFont::from_font_size(13.0),
-        TextColor(Color::srgb(0.75, 0.78, 0.85)),
-        panel_bg(),
-        Node {
+    // Help hint, bottom-centre.
+    commands
+        .spawn(Node {
             position_type: PositionType::Absolute,
+            width: Val::Percent(100.0),
             bottom: Val::Px(10.0),
-            left: Val::Px(10.0),
-            padding: UiRect::all(Val::Px(6.0)),
+            justify_content: JustifyContent::Center,
             ..default()
-        },
-        GlobalZIndex(10),
-    ));
+        })
+        .with_child((
+            Text::new("Press H for help"),
+            TextFont::from_font_size(12.0),
+            TextColor(Color::srgb(0.75, 0.78, 0.85)),
+            panel_bg(),
+            Node {
+                padding: UiRect::axes(Val::Px(8.0), Val::Px(4.0)),
+                ..default()
+            },
+            GlobalZIndex(10),
+        ));
+
+    // Controls help, centred; toggled with H.
+    commands
+        .spawn((
+            HelpPanel,
+            Node {
+                position_type: PositionType::Absolute,
+                width: Val::Percent(100.0),
+                height: Val::Percent(100.0),
+                justify_content: JustifyContent::Center,
+                align_items: AlignItems::Center,
+                ..default()
+            },
+            Visibility::Hidden,
+            GlobalZIndex(30),
+        ))
+        .with_children(|p| {
+            p.spawn((
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    row_gap: Val::Px(10.0),
+                    padding: UiRect::all(Val::Px(20.0)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.02, 0.03, 0.06, 0.9)),
+            ))
+            .with_children(|p| {
+                p.spawn((
+                    Text::new("Controls"),
+                    TextFont::from_font_size(22.0),
+                    TextColor(Color::srgb(1.0, 0.85, 0.4)),
+                ));
+                p.spawn((
+                    Text::new(CONTROLS.join("\n")),
+                    TextFont::from_font_size(17.0),
+                    TextColor(Color::srgb(0.85, 0.88, 0.92)),
+                ));
+            });
+        });
 
     // Crosshair, centred.
     commands
@@ -273,7 +333,12 @@ fn update_target_text(
     text: Single<(&mut Text, &mut Visibility), With<TargetText>>,
 ) {
     let (mut text, mut vis) = text.into_inner();
-    let Some(item) = target.0.and_then(|e| items.get(e).ok()) else {
+    // Doorways already carry a floating label; no target info for them.
+    let Some(item) = target
+        .0
+        .and_then(|e| items.get(e).ok())
+        .filter(|i| i.kind != InteractKind::Doorway)
+    else {
         vis.set_if_neq(Visibility::Hidden);
         return;
     };
@@ -283,17 +348,6 @@ fn update_target_text(
     let link = if e.is_symlink { " (symlink)" } else { "" };
     let ro = if e.readonly { "  read-only" } else { "" };
     let s = match (item.kind, e.kind) {
-        (InteractKind::Doorway, _) => {
-            let count = match e.child_count {
-                Some(n) => format!("{n} items"),
-                None => "unreadable".to_string(),
-            };
-            format!(
-                "{}/{link}\nfolder - {count} - modified {}{ro}\nwalk through to enter",
-                e.name,
-                fsread::human_age(e.modified)
-            )
-        }
         (_, EntryKind::File) => format!(
             "{}{link}\n{} - modified {}{ro}\n[E] read",
             e.name,
@@ -377,5 +431,17 @@ fn update_preview_image(
             node_image.image = Handle::default();
             node.display = Display::None;
         }
+    }
+}
+
+fn toggle_help(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut panel: Single<&mut Visibility, With<HelpPanel>>,
+) {
+    if keys.just_pressed(KeyCode::KeyH) {
+        **panel = match **panel {
+            Visibility::Hidden => Visibility::Inherited,
+            _ => Visibility::Hidden,
+        };
     }
 }

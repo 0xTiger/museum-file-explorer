@@ -221,7 +221,7 @@ fn hotkeys(
         }
     }
 
-    if keys.just_pressed(KeyCode::KeyH) {
+    if keys.just_pressed(KeyCode::KeyJ) {
         explorer.show_hidden = !explorer.show_hidden;
         explorer.reload();
     }
