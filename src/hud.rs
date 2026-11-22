@@ -25,6 +25,7 @@ impl Plugin for HudPlugin {
                 update_target_text,
                 update_preview,
                 update_preview_image,
+                scroll_preview,
             )
                 .in_set(HudSystems)
                 .after(crate::player::PlayerSystems)
@@ -48,6 +49,11 @@ struct PreviewTitle;
 struct PreviewBody;
 #[derive(Component)]
 struct PreviewImage;
+#[derive(Component)]
+struct PreviewScroll;
+
+/// How far one Page Up / Page Down moves, as a fraction of the visible height.
+const PAGE_FRACTION: f32 = 0.9;
 
 fn panel_bg() -> BackgroundColor {
     BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.65))
@@ -76,7 +82,7 @@ fn setup_hud(mut commands: Commands) {
     commands.spawn((
         Text::new(
             "Click: capture mouse    WASD: walk    Shift: run    Mouse: look    Walk through doorways to enter folders\n\
-             E / Click: read book    Q: close book    Backspace: back to parent room\n\
+             E / Click: read book    Q: close book    PgUp / PgDn: scroll book    Backspace: back to parent room\n\
              H: toggle hidden files    R: reload    Home: $HOME    Esc: release mouse",
         ),
         TextFont::from_font_size(13.0),
@@ -148,7 +154,7 @@ fn setup_hud(mut commands: Commands) {
                 top: Val::Px(10.0),
                 right: Val::Px(10.0),
                 width: Val::Px(620.0),
-                max_height: Val::Percent(85.0),
+                max_height: Val::Percent(80.0),
                 padding: UiRect::all(Val::Px(10.0)),
                 flex_direction: FlexDirection::Column,
                 row_gap: Val::Px(8.0),
@@ -166,12 +172,37 @@ fn setup_hud(mut commands: Commands) {
                 TextFont::from_font_size(16.0),
                 TextColor(Color::srgb(1.0, 0.85, 0.4)),
             ));
-            p.spawn((PreviewImage, ImageNode::default(), Node::default(), Visibility::Hidden));
+            // Hidden with `Display::None` so it takes no space when unused.
             p.spawn((
+                PreviewImage,
+                ImageNode::default(),
+                Node {
+                    display: Display::None,
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+            ));
+            p.spawn((
+                PreviewScroll,
+                ScrollPosition::default(),
+                Node {
+                    flex_direction: FlexDirection::Column,
+                    justify_content: JustifyContent::FlexStart,
+                    overflow: Overflow::scroll_y(),
+                    min_height: Val::Px(0.0),
+                    flex_shrink: 1.0,
+                    ..default()
+                },
+            ))
+            .with_child((
                 PreviewBody,
                 Text::new(""),
                 TextFont::from_font_size(13.0),
                 TextColor(Color::srgb(0.85, 0.88, 0.92)),
+                Node {
+                    flex_shrink: 0.0,
+                    ..default()
+                },
             ));
         });
 }
@@ -278,38 +309,70 @@ fn update_preview(
     mut panel: Single<&mut Visibility, With<PreviewPanel>>,
     mut title: Single<&mut Text, (With<PreviewTitle>, Without<PreviewBody>)>,
     mut body: Single<&mut Text, (With<PreviewBody>, Without<PreviewTitle>)>,
+    mut scroll: Single<&mut ScrollPosition, With<PreviewScroll>>,
 ) {
     if !preview.is_changed() {
         return;
     }
     match &preview.0 {
         Some((path, content)) => {
-            title.0 = format!("{}   [Q / E to close]", path.display());
+            // A new file (not just the image result arriving) starts at the top.
+            if !title.0.starts_with(&*path.to_string_lossy()) {
+                scroll.0 = Vec2::ZERO;
+            }
+            title.0 = format!("{}   [Q / E to close, PgUp / PgDn to scroll]", path.display());
             body.0 = content.clone();
             **panel = Visibility::Inherited;
         }
-        None => **panel = Visibility::Hidden,
+        None => {
+            **panel = Visibility::Hidden;
+            title.0.clear();
+        }
+    }
+}
+
+fn scroll_preview(
+    keys: Res<ButtonInput<KeyCode>>,
+    preview: Res<Preview>,
+    scroll: Single<(&mut ScrollPosition, &ComputedNode), With<PreviewScroll>>,
+) {
+    if preview.0.is_none() {
+        return;
+    }
+    let (mut pos, node) = scroll.into_inner();
+    let page = node.size.y * node.inverse_scale_factor * PAGE_FRACTION;
+    let max = ((node.content_size.y - node.size.y) * node.inverse_scale_factor).max(0.0);
+    let mut y = pos.0.y;
+    if keys.just_pressed(KeyCode::PageDown) {
+        y += page;
+    }
+    if keys.just_pressed(KeyCode::PageUp) {
+        y -= page;
+    }
+    let y = y.clamp(0.0, max);
+    if y != pos.0.y {
+        pos.0.y = y;
     }
 }
 
 fn update_preview_image(
     view: Res<ImagePreview>,
-    image: Single<(&mut ImageNode, &mut Node, &mut Visibility), With<PreviewImage>>,
+    image: Single<(&mut ImageNode, &mut Node), With<PreviewImage>>,
 ) {
     if !view.is_changed() {
         return;
     }
-    let (mut node_image, mut node, mut vis) = image.into_inner();
+    let (mut node_image, mut node) = image.into_inner();
     match &view.shown {
         Some((handle, size)) => {
             node_image.image = handle.clone();
             node.width = Val::Px(size.x);
             node.height = Val::Px(size.y);
-            *vis = Visibility::Inherited;
+            node.display = Display::Flex;
         }
         None => {
             node_image.image = Handle::default();
-            *vis = Visibility::Hidden;
+            node.display = Display::None;
         }
     }
 }

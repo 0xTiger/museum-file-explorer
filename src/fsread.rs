@@ -12,7 +12,7 @@ use std::time::SystemTime;
 use std::collections::HashSet;
 
 /// Bytes read from a file for its preview.
-const PREVIEW_BYTES: u64 = 4096;
+const PREVIEW_BYTES: u64 = 128 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryKind {
@@ -114,7 +114,7 @@ pub fn preview(path: &Path) -> String {
 
     match text {
         Some(s) if !s.contains('\0') => {
-            const MAX_LINES: usize = 40;
+            const MAX_LINES: usize = 3000;
             const MAX_COLS: usize = 90;
             let mut out: Vec<String> = s
                 .lines()
