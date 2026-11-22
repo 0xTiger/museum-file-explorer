@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bevy::asset::RenderAssetUsages;
+use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 
 use crate::fsread::FsEntry;
@@ -157,19 +159,18 @@ pub struct WorldLabel {
 
 #[derive(Resource)]
 struct Assets3d {
-    cube: Handle<Mesh>,
     floor: Handle<StandardMaterial>,
     wall: Handle<StandardMaterial>,
     ceiling: Handle<StandardMaterial>,
     wood: Handle<StandardMaterial>,
     trim: Handle<StandardMaterial>,
     lamp: Handle<StandardMaterial>,
-    books: HashMap<(u16, u8), Handle<StandardMaterial>>,
+    /// White material for books; their colours come from vertex colours.
+    book: Handle<StandardMaterial>,
 }
 
 fn setup_assets(
     mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
 ) {
     let mut mat = |color: Color, roughness: f32| {
@@ -180,14 +181,13 @@ fn setup_assets(
         })
     };
     let assets = Assets3d {
-        cube: meshes.add(Cuboid::new(1.0, 1.0, 1.0)),
         floor: mat(Color::srgb(0.36, 0.24, 0.15), 0.7),
         wall: mat(Color::srgb(0.80, 0.74, 0.62), 0.95),
         ceiling: mat(Color::srgb(0.30, 0.27, 0.24), 0.95),
         wood: mat(Color::srgb(0.25, 0.15, 0.08), 0.6),
         trim: mat(Color::srgb(0.18, 0.10, 0.05), 0.6),
         lamp: Handle::default(),
-        books: HashMap::new(),
+        book: mat(Color::WHITE, 0.85),
     };
     let assets = Assets3d {
         lamp: materials.add(StandardMaterial {
@@ -277,8 +277,8 @@ fn refresh_known(mut explorer: ResMut<Explorer>) {
 fn stream_rooms(
     mut commands: Commands,
     mut explorer: ResMut<Explorer>,
-    mut assets: ResMut<Assets3d>,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    assets: Res<Assets3d>,
+    mut meshes: ResMut<Assets<Mesh>>,
     player: Single<&Transform, With<Player>>,
     labels: Query<(Entity, &WorldLabel)>,
 ) {
@@ -337,7 +337,7 @@ fn stream_rooms(
     for (_, path, place) in candidates.into_iter().take(SPAWNS_PER_FRAME) {
         let layout = explorer.layout(&path);
         let floors = explorer.floors_for(&path, &layout);
-        let e = spawn_room(&mut commands, &mut assets, &mut materials, &layout, place, floors);
+        let e = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, floors);
         explorer.spawned.insert(path, (e, floors));
     }
 }
@@ -717,21 +717,14 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         }
     }
 
-    // Ceiling lamps, roughly one per 10 m of depth, plus a light for each
-    // further floor hanging in the open centre.
+    // Ceiling lamps, roughly one per 10 m of depth, each with a light just
+    // below it.
     let lamp_count = ((d / 10.0).ceil() as usize).max(1);
     let mut lights = Vec::new();
     for i in 0..lamp_count {
         let z = -d * (i as f32 + 0.5) / lamp_count as f32;
-        b.block(
-            Vec3::new(-0.35, top - 0.08, z - 0.35),
-            Vec3::new(0.35, top, z + 0.35),
-            &assets.lamp.clone(),
-            false,
-        );
-        for floor in 0..floors {
-            lights.push(Vec3::new(0.0, floor as f32 * FLOOR_H + ROOM_H - 0.4, z));
-        }
+        b.block(Vec3::new(-0.35, top - 0.08, z - 0.35), Vec3::new(0.35, top, z + 0.35), &assets.lamp, false);
+        lights.push(Vec3::new(0.0, top - 0.4, z));
     }
 
     // Notes about the room itself.
@@ -755,8 +748,8 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
 
 fn spawn_room(
     commands: &mut Commands,
-    assets: &mut Assets3d,
-    materials: &mut Assets<StandardMaterial>,
+    assets: &Assets3d,
+    mesh_assets: &mut Assets<Mesh>,
     l: &RoomLayout,
     place: Place,
     floors: usize,
@@ -781,9 +774,35 @@ fn spawn_room(
         ))
         .id();
 
+    // Merge the static boxes into one mesh per material, and all books into
+    // one vertex-coloured mesh: a handful of render entities per room
+    // instead of thousands.
+    let mut groups: Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)> = Vec::new();
+    for (tf, mat) in meshes {
+        let i = match groups.iter().position(|(m, _)| *m == mat) {
+            Some(i) => i,
+            None => {
+                groups.push((mat, Vec::new()));
+                groups.len() - 1
+            }
+        };
+        groups[i].1.push((tf, [1.0; 4]));
+    }
+    if !l.books.is_empty() {
+        let books = l
+            .books
+            .iter()
+            .map(|book| {
+                let color = book_color(book_color_key(&book.entry)).to_linear().to_f32_array();
+                (Transform::from_translation(book.center).with_scale(book.size), color)
+            })
+            .collect();
+        groups.push((assets.book.clone(), books));
+    }
+
     commands.entity(root).with_children(|p| {
-        for (tf, mat) in meshes {
-            p.spawn((Mesh3d(assets.cube.clone()), MeshMaterial3d(mat), tf));
+        for (mat, boxes) in groups {
+            p.spawn((Mesh3d(mesh_assets.add(boxes_mesh(&boxes))), MeshMaterial3d(mat)));
         }
         for light in lights {
             p.spawn((
@@ -797,31 +816,11 @@ fn spawn_room(
             ));
         }
         for book in &l.books {
-            let key = book_color_key(&book.entry);
-            let mat = assets
-                .books
-                .entry(key)
-                .or_insert_with(|| {
-                    materials.add(StandardMaterial {
-                        base_color: book_color(key),
-                        perceptual_roughness: 0.85,
-                        ..default()
-                    })
-                })
-                .clone();
-            p.spawn((
-                Mesh3d(assets.cube.clone()),
-                MeshMaterial3d(mat),
-                Transform::from_translation(book.center).with_scale(book.size),
-                Interactable {
-                    kind: InteractKind::Book,
-                    entry: book.entry.clone(),
-                    bounds: place.aabb(
-                        book.center - book.size / 2.0,
-                        book.center + book.size / 2.0,
-                    ),
-                },
-            ));
+            p.spawn(Interactable {
+                kind: InteractKind::Book,
+                entry: book.entry.clone(),
+                bounds: place.aabb(book.center - book.size / 2.0, book.center + book.size / 2.0),
+            });
         }
         // Invisible targets in each doorway so the HUD can describe the folder.
         for dr in l.doors.iter().filter(|dr| dr.floor < floors) {
@@ -858,6 +857,44 @@ fn spawn_room(
     }
 
     root
+}
+
+/// One mesh made of axis-aligned boxes, each given as a transform of the unit
+/// cube (translation and scale only) and a vertex colour.
+fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
+    // Each face: outward normal and two in-plane axes with u x v = normal,
+    // so the corners below wind counter-clockwise seen from outside.
+    const FACES: [(Vec3, Vec3, Vec3); 6] = [
+        (Vec3::X, Vec3::Y, Vec3::Z),
+        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+        (Vec3::Y, Vec3::Z, Vec3::X),
+        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+        (Vec3::Z, Vec3::X, Vec3::Y),
+        (Vec3::NEG_Z, Vec3::Y, Vec3::X),
+    ];
+    const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+    let n = boxes.len() * 24;
+    let mut positions = Vec::with_capacity(n);
+    let mut normals = Vec::with_capacity(n);
+    let mut colors = Vec::with_capacity(n);
+    let mut indices = Vec::with_capacity(boxes.len() * 36);
+    for (tf, color) in boxes {
+        let half = tf.scale / 2.0;
+        for (normal, u, v) in FACES {
+            let base = positions.len() as u32;
+            for (a, b) in CORNERS {
+                positions.push((tf.translation + (normal + u * a + v * b) * half).to_array());
+                normals.push(normal.to_array());
+                colors.push(*color);
+            }
+            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(indices))
 }
 
 /// The enclosed stairwell in the west gallery of a multi-floor room: two
@@ -944,14 +981,13 @@ mod tests {
 
     fn test_assets() -> Assets3d {
         Assets3d {
-            cube: Handle::default(),
             floor: Handle::default(),
             wall: Handle::default(),
             ceiling: Handle::default(),
             wood: Handle::default(),
             trim: Handle::default(),
             lamp: Handle::default(),
-            books: HashMap::new(),
+            book: Handle::default(),
         }
     }
 
