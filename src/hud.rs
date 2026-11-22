@@ -270,13 +270,21 @@ fn setup_hud(mut commands: Commands) {
 fn update_labels(
     explorer: Res<Explorer>,
     camera: Single<(&Camera, &GlobalTransform), With<Player>>,
-    mut labels: Query<(&WorldLabel, &mut Node, &mut Visibility, &mut TextColor, &ComputedNode)>,
+    mut labels: Query<(
+        &WorldLabel,
+        &mut UiTransform,
+        &mut Visibility,
+        &mut TextColor,
+        &ComputedNode,
+    )>,
 ) {
     let (camera, cam_tf) = *camera;
     let cam_pos = cam_tf.translation();
     let forward = cam_tf.forward().as_vec3();
 
-    for (label, mut node, mut vis, mut color, computed) in &mut labels {
+    // Only write values that changed: any write marks the component changed,
+    // which makes Bevy redo work for it.
+    for (label, mut transform, mut vis, mut color, computed) in &mut labels {
         let to_label = label.anchor - cam_pos;
         let dist = to_label.length();
         let range = if label.room == explorer.current {
@@ -289,11 +297,21 @@ fn update_labels(
 
         match screen {
             Some(screen) if in_front && dist < range => {
-                let size = computed.size * computed.inverse_scale_factor;
-                node.left = Val::Px(screen.x - size.x / 2.0);
-                node.top = Val::Px(screen.y - size.y / 2.0);
+                // Top-left corner in logical pixels, snapped to whole
+                // physical pixels like the layout would, so text stays crisp.
+                let scale = computed.inverse_scale_factor.recip();
+                let top_left = (screen - computed.size * computed.inverse_scale_factor / 2.0)
+                    * scale;
+                let top_left = top_left.round() / scale;
+                let translation = Val2::px(top_left.x, top_left.y);
+                if transform.translation != translation {
+                    transform.translation = translation;
+                }
                 let alpha = (1.0 - (dist - range * 0.6) / (range * 0.4)).clamp(0.0, 1.0);
-                color.0 = Color::srgba(1.0, 1.0, 1.0, alpha);
+                let new_color = Color::srgba(1.0, 1.0, 1.0, alpha);
+                if color.0 != new_color {
+                    color.0 = new_color;
+                }
                 vis.set_if_neq(Visibility::Inherited);
             }
             _ => {

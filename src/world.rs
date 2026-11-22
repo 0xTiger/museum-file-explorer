@@ -847,11 +847,16 @@ fn spawn_room(
             TextColor(Color::WHITE),
             TextLayout::justify(Justify::Center),
             BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+            // Laid out once at the top-left corner; `update_labels` moves it
+            // with a `UiTransform`, which doesn't redo the UI layout.
             Node {
                 position_type: PositionType::Absolute,
+                left: Val::Px(0.0),
+                top: Val::Px(0.0),
                 padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
                 ..default()
             },
+            UiTransform::default(),
             Visibility::Hidden,
         ));
     }
