@@ -10,10 +10,14 @@ use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use crate::fsread::{self, EntryKind};
 use crate::imageview::ImagePreview;
 use crate::layout::{CORRIDOR_LEN, Place};
-use crate::world::{Explorer, InteractKind, Interactable, Solids, entrance_pose};
+use crate::world::{Explorer, Ground, InteractKind, Interactable, Solids, entrance_pose};
 
 pub const EYE_HEIGHT: f32 = 1.7;
 const RADIUS: f32 = 0.3;
+/// Highest step the player walks up without being blocked.
+const STEP: f32 = 0.6;
+/// Height of the player's head above their feet, for collisions.
+const HEAD: f32 = 1.9;
 const WALK_SPEED: f32 = 7.5;
 const SPRINT_MULT: f32 = 2.0;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
@@ -124,6 +128,7 @@ fn movement(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     solids: Query<&Solids>,
+    ground: Query<&Ground>,
     mut player: Single<(&mut Transform, &Player)>,
 ) {
     let (tf, p) = &mut *player;
@@ -150,13 +155,14 @@ fn movement(
     }
     // Clamp the timestep so a slow frame can't tunnel through a wall.
     let dt = time.delta_secs().min(1.0 / 30.0);
+    let feet = tf.translation.y - EYE_HEIGHT;
     let mut pos = tf.translation + dir.normalize_or_zero() * speed * dt;
-    pos.y = EYE_HEIGHT;
 
-    // Push the player out of anything solid (two passes handle corners).
+    // Push the player out of anything solid at their height (two passes
+    // handle corners).
     for _ in 0..2 {
         for s in solids.iter().flat_map(|s| s.0.iter()) {
-            if s.min.y > EYE_HEIGHT {
+            if s.max.y <= feet + STEP || s.min.y >= feet + HEAD {
                 continue;
             }
             let min = s.min.xz() - RADIUS;
@@ -178,6 +184,16 @@ fn movement(
             }
         }
     }
+    // Stand on the highest surface within a step of the feet (stairs and
+    // floors). Off every surface (e.g. before a corridor has loaded), keep
+    // the current height.
+    let ground = ground
+        .iter()
+        .flat_map(|g| g.0.iter())
+        .filter_map(|s| s.height_at(pos.xz()))
+        .filter(|h| *h <= feet + STEP)
+        .reduce(f32::max);
+    pos.y = ground.unwrap_or(feet) + EYE_HEIGHT;
     tf.translation = pos;
 }
 

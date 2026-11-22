@@ -11,6 +11,13 @@
 //! guarantee that a room, its parent and all its children never overlap, so
 //! the world can be generated on the fly as the player walks around.
 //!
+//! Rooms with more than [`DOORS_PER_FLOOR`] subfolders get several floors:
+//! galleries run along the walls around an open centre, each floor holds at
+//! most [`DOORS_PER_FLOOR`] doorways (on the east and west walls), and a
+//! stairwell in the west gallery, between the second and third west
+//! doorways, connects the floors. Child rooms sit at the
+//! height of their doorway's floor.
+//!
 //! Small leaf directories (no subfolders, few files) become a labelled
 //! bookcase in the parent room instead of a room of their own.
 
@@ -28,12 +35,45 @@ pub const ROOM_H: f32 = 4.2;
 pub const DOOR_W: f32 = 1.8;
 pub const DOOR_H: f32 = 2.5;
 pub const CORRIDOR_LEN: f32 = 3.0;
+
+/// Height from one floor of a multi-floor room to the next. More than
+/// `ROOM_H` (plus slabs), so single-storey child rooms on neighbouring floors
+/// never overlap.
+pub const FLOOR_H: f32 = 4.8;
+/// Rooms with more subfolders than this get several floors.
+pub const DOORS_PER_FLOOR: usize = 8;
+/// Width of the walkways along the walls of the upper floors.
+pub const GALLERY_W: f32 = 3.0;
+/// Thickness of the wall between the two flights.
+pub const LANE_GAP: f32 = 0.1;
+/// Thickness of the stairwell's own walls.
+pub const STAIR_WALL_T: f32 = 0.15;
+/// Width of one flight of stairs: two flights, the wall between them and the
+/// wall facing the open centre fill the west gallery.
+pub const LANE_W: f32 = (GALLERY_W - LANE_GAP - STAIR_WALL_T) / 2.0;
+/// Half the length of a flight of stairs, leaving the gallery in front of the
+/// neighbouring doorways free.
+pub const STAIR_HALF: f32 = (SIDE_SLOT - DOOR_W) / 2.0 - 1.2;
+/// Centre (z) of the stairwell: halfway between the second and third
+/// doorways on the west wall.
+pub const STAIR_CENTER_Z: f32 = (side_z(1) + side_z(2)) / 2.0;
+pub const RAIL_H: f32 = 1.05;
+
+/// Interior height of a room with `floors` floors.
+pub fn room_height(floors: usize) -> f32 {
+    floors.saturating_sub(1) as f32 * FLOOR_H + ROOM_H
+}
 /// Rooms are at most this wide, so children always fit into their slots.
 pub const MAX_ROOM_W: f32 = 12.0;
 const MIN_ROOM_W: f32 = 8.0;
 /// Spacing of doorways along the east/west walls.
 const SIDE_SLOT: f32 = MAX_ROOM_W + 1.5;
 const SIDE_MARGIN: f32 = 1.0;
+
+/// z of the doorways in side-wall slot `slot` (0 = nearest the entrance).
+const fn side_z(slot: usize) -> f32 {
+    -(SIDE_MARGIN + SIDE_SLOT * (slot as f32 + 0.5))
+}
 
 /// Free space just inside the entrance.
 const ENTRY_ZONE: f32 = 2.5;
@@ -45,6 +85,9 @@ pub const BOARD_T: f32 = 0.03;
 const BOOK_SPAN: f32 = UNIT_W / 2.0 - 0.05;
 /// Free space kept on each side of a doorway when lining walls with bookcases.
 const DOOR_CLEARANCE: f32 = 0.35;
+/// Free space kept around the stairwell (on the ground floor), so its
+/// entrance can be reached.
+const STAIR_CLEARANCE: f32 = 1.2;
 
 /// A folder becomes a bookcase (instead of a room) if it has at most this
 /// many files, counting files in its subfolders, provided those subfolders
@@ -121,6 +164,9 @@ pub struct Aabb {
 }
 
 impl Aabb {
+    pub fn distance(&self, p: Vec3) -> f32 {
+        (p.clamp(self.min, self.max) - p).length()
+    }
     pub fn center(&self) -> Vec3 {
         (self.min + self.max) / 2.0
     }
@@ -153,6 +199,67 @@ pub struct Door {
     pub outward: Vec3,
     /// Placement of the child room relative to this room.
     pub child_place: Place,
+    /// Floor the doorway is on (0 = ground floor).
+    pub floor: usize,
+}
+
+/// One flight of stairs in a multi-floor room's stairwell, rising along z
+/// from `from_floor` to the floor above.
+pub struct Stair {
+    pub from_floor: usize,
+    pub lane: usize,
+    /// z of the bottom end (`STAIR_CENTER_Z ± STAIR_HALF`); the top end is
+    /// at the other one.
+    pub low_z: f32,
+    pub x0: f32,
+    pub x1: f32,
+}
+
+impl Stair {
+    /// +1 if the bottom end is the south end (nearer the entrance), else -1.
+    pub fn low_end(&self) -> f32 {
+        (self.low_z - STAIR_CENTER_Z).signum()
+    }
+}
+
+/// A walkable surface: an xz rectangle, flat or sloping (stairs).
+#[derive(Clone, Copy, Debug)]
+pub struct Surface {
+    pub min: Vec2,
+    pub max: Vec2,
+    /// A point on the surface (x, height, z).
+    pub origin: Vec3,
+    /// Rise per metre along x and z.
+    pub grad: Vec2,
+}
+
+impl Surface {
+    fn flat(min: Vec2, max: Vec2, y: f32) -> Self {
+        Surface {
+            min,
+            max,
+            origin: Vec3::new(min.x, y, min.y),
+            grad: Vec2::ZERO,
+        }
+    }
+
+    /// Height of the surface at `p` (xz), if `p` is over it.
+    pub fn height_at(&self, p: Vec2) -> Option<f32> {
+        let eps = 1e-4;
+        (p.cmpge(self.min - eps).all() && p.cmple(self.max + eps).all())
+            .then(|| self.origin.y + self.grad.dot(p - self.origin.xz()))
+    }
+
+    pub fn placed(&self, place: Place) -> Surface {
+        let a = place.apply(Vec3::new(self.min.x, 0.0, self.min.y));
+        let b = place.apply(Vec3::new(self.max.x, 0.0, self.max.y));
+        Surface {
+            min: a.min(b).xz(),
+            max: a.max(b).xz(),
+            origin: place.apply(self.origin),
+            grad: Place::rotate(place.quarter, Vec3::new(self.grad.x, 0.0, self.grad.y)).xz(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,6 +321,8 @@ pub struct RoomLayout {
     pub width: f32,
     pub depth: f32,
     pub has_entrance: bool,
+    /// Number of floors (1 for an ordinary room).
+    pub floors: usize,
     pub doors: Vec<Door>,
     pub units: Vec<Unit>,
     pub books: Vec<Book>,
@@ -224,12 +333,13 @@ pub struct RoomLayout {
 }
 
 impl RoomLayout {
-    /// Interior plus the entrance corridor, in local space.
-    pub fn walkable_local(&self) -> [(Vec3, Vec3); 2] {
+    /// Interior plus the entrance corridor, in local space, when built with
+    /// `floors` floors.
+    pub fn walkable_local(&self, floors: usize) -> [(Vec3, Vec3); 2] {
         [
             (
                 Vec3::new(-self.width / 2.0, 0.0, -self.depth),
-                Vec3::new(self.width / 2.0, ROOM_H, 0.0),
+                Vec3::new(self.width / 2.0, room_height(floors), 0.0),
             ),
             (
                 Vec3::new(-DOOR_W / 2.0, 0.0, 0.0),
@@ -238,13 +348,14 @@ impl RoomLayout {
         ]
     }
 
-    /// Whole footprint including walls and corridor, in local space.
-    pub fn footprint_local(&self) -> (Vec3, Vec3) {
+    /// Whole footprint including walls and corridor, in local space, when
+    /// built with `floors` floors.
+    pub fn footprint_local(&self, floors: usize) -> (Vec3, Vec3) {
         (
-            Vec3::new(-self.width / 2.0 - WALL_T, 0.0, -self.depth - WALL_T),
+            Vec3::new(-self.width / 2.0 - WALL_T, -0.1, -self.depth - WALL_T),
             Vec3::new(
                 self.width / 2.0 + WALL_T,
-                ROOM_H,
+                room_height(floors) + 0.1,
                 if self.has_entrance { CORRIDOR_LEN } else { WALL_T },
             ),
         )
@@ -253,6 +364,125 @@ impl RoomLayout {
     pub fn door_to(&self, child: &Path) -> Option<&Door> {
         self.doors.iter().find(|d| d.entry.path == child)
     }
+
+    pub fn has_stairs(&self) -> bool {
+        self.floors > 1
+    }
+
+    /// Half-width of the open centre; the galleries lie outside it.
+    pub fn atrium_half(&self) -> f32 {
+        self.width / 2.0 - GALLERY_W
+    }
+
+    /// Floor areas of each upper floor (xz min/max): galleries along all
+    /// four walls around the open centre, the west one interrupted by the
+    /// stairwell (but running under its end walls, where the openings are).
+    pub fn gallery_rects(&self) -> Vec<(Vec2, Vec2)> {
+        let (hw, d, a) = (self.width / 2.0, self.depth, self.atrium_half());
+        let (n, s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
+        vec![
+            (Vec2::new(a, -d), Vec2::new(hw, 0.0)),
+            (Vec2::new(-hw, -d), Vec2::new(-a, n)),
+            (Vec2::new(-hw, s), Vec2::new(-a, 0.0)),
+            (Vec2::new(-a, -d), Vec2::new(a, -d + GALLERY_W)),
+            (Vec2::new(-a, -GALLERY_W), Vec2::new(a, 0.0)),
+        ]
+    }
+
+    /// The gallery floors as drawn: like `gallery_rects`, but stopping at
+    /// the stairwell's end walls instead of running under them, so no two
+    /// faces share a plane (which would flicker).
+    pub fn gallery_slab_rects(&self) -> Vec<(Vec2, Vec2)> {
+        let (n, s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
+        self.gallery_rects()
+            .into_iter()
+            .map(|(mut lo, mut hi)| {
+                if self.has_stairs() && hi.x <= -self.atrium_half() {
+                    if hi.y == n {
+                        hi.y -= STAIR_WALL_T;
+                    }
+                    if lo.y == s {
+                        lo.y += STAIR_WALL_T;
+                    }
+                }
+                (lo, hi)
+            })
+            .collect()
+    }
+
+    /// x range of a stairwell lane (0 = against the west wall).
+    pub fn lane_x(&self, lane: usize) -> (f32, f32) {
+        let x0 = -self.width / 2.0 + lane as f32 * (LANE_W + LANE_GAP);
+        (x0, x0 + LANE_W)
+    }
+
+    /// Flights of stairs when built with `floors` floors. Even flights use
+    /// lane 0 and rise northwards, odd ones lane 1 and rise southwards, so
+    /// each flight starts where the previous one ends. The first one starts
+    /// at the end nearer the entrance.
+    pub fn stairs(&self, floors: usize) -> Vec<Stair> {
+        (0..floors.min(self.floors).saturating_sub(1))
+            .map(|s| {
+                let lane = s % 2;
+                let (x0, x1) = self.lane_x(lane);
+                let south = if lane == 0 { 1.0 } else { -1.0 };
+                Stair {
+                    from_floor: s,
+                    lane,
+                    low_z: STAIR_CENTER_Z + south * STAIR_HALF,
+                    x0,
+                    x1,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the stairwell wall at the south (`end` > 0) or north end of
+    /// `lane` has an opening on `floor`, where a flight starts or ends.
+    pub fn stair_opening(&self, stairs: &[Stair], end: f32, lane: usize, floor: usize) -> bool {
+        stairs.iter().any(|s| {
+            s.lane == lane
+                && ((s.from_floor == floor && s.low_end() == end.signum())
+                    || (s.from_floor + 1 == floor && s.low_end() == -end.signum()))
+        })
+    }
+
+    /// Everything the player can stand on, in local space, when built with
+    /// `floors` floors.
+    pub fn surfaces_local(&self, floors: usize) -> Vec<Surface> {
+        let hw = self.width / 2.0;
+        let d = self.depth;
+        let mut out = vec![Surface::flat(Vec2::new(-hw, -d), Vec2::new(hw, 0.0), 0.0)];
+        if self.has_entrance {
+            out.push(Surface::flat(
+                Vec2::new(-DOOR_W / 2.0, 0.0),
+                Vec2::new(DOOR_W / 2.0, CORRIDOR_LEN),
+                0.0,
+            ));
+        }
+        let floors = floors.min(self.floors);
+        for k in 1..floors {
+            let y = k as f32 * FLOOR_H;
+            out.extend(self.gallery_rects().into_iter().map(|(lo, hi)| Surface::flat(lo, hi, y)));
+        }
+        for s in self.stairs(floors) {
+            out.push(Surface {
+                min: Vec2::new(s.x0, STAIR_CENTER_Z - STAIR_HALF),
+                max: Vec2::new(s.x1, STAIR_CENTER_Z + STAIR_HALF),
+                origin: Vec3::new(s.x0, s.from_floor as f32 * FLOOR_H, s.low_z),
+                grad: Vec2::new(0.0, -s.low_end() * FLOOR_H / (2.0 * STAIR_HALF)),
+            });
+        }
+        out
+    }
+}
+
+/// z range of the stairwell including its end walls.
+fn stairwell_z() -> (f32, f32) {
+    (
+        STAIR_CENTER_Z - STAIR_HALF - STAIR_WALL_T,
+        STAIR_CENTER_Z + STAIR_HALF + STAIR_WALL_T,
+    )
 }
 
 fn hash01(s: &str, salt: u64) -> f32 {
@@ -354,8 +584,12 @@ fn cases_along(from: f32, to: f32, cuts: &[(f32, f32)]) -> Vec<f32> {
 struct DoorPlan {
     entrance: bool,
     north: bool,
+    /// Ground-floor doorways only: bookcases stand on the ground floor.
     east_z: Vec<f32>,
     west_z: Vec<f32>,
+    /// Whether there is a stairwell (in the west gallery), kept free of
+    /// bookcases on the ground floor.
+    stairs: bool,
 }
 
 fn door_cut(center: f32) -> (f32, f32) {
@@ -373,7 +607,12 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
     let entrance_cut: Vec<_> = doors.entrance.then(|| door_cut(0.0)).into_iter().collect();
     let north_cut: Vec<_> = doors.north.then(|| door_cut(0.0)).into_iter().collect();
     let east_cuts: Vec<_> = doors.east_z.iter().map(|z| door_cut(*z)).collect();
-    let west_cuts: Vec<_> = doors.west_z.iter().map(|z| door_cut(*z)).collect();
+    let mut west_cuts: Vec<_> = doors.west_z.iter().map(|z| door_cut(*z)).collect();
+    if doors.stairs {
+        // Keep the stairwell and the way to its entrances clear.
+        let (z0, z1) = stairwell_z();
+        west_cuts.push((z0 - STAIR_CLEARANCE, z1 + STAIR_CLEARANCE));
+    }
 
     // The end walls run the full width; the side walls stop short of the
     // corners so the units never overlap there.
@@ -410,6 +649,17 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
                 0.0,
                 -(ENTRY_ZONE + UnitKind::Freestanding.depth() / 2.0 + row as f32 * ROW_PITCH),
             );
+            if doors.stairs {
+                // Leave an aisle along the stairwell.
+                let (z0, z1) = stairwell_z();
+                let half_d = UnitKind::Freestanding.depth() / 2.0;
+                let near_x = pos.x - UNIT_W / 2.0 < -hw + GALLERY_W + STAIR_CLEARANCE;
+                let near_z = pos.z + half_d > z0 - STAIR_CLEARANCE
+                    && pos.z - half_d < z1 + STAIR_CLEARANCE;
+                if near_x && near_z {
+                    continue;
+                }
+            }
             slots.push((UnitKind::Freestanding, Place { pos, quarter: 0 }));
         }
     }
@@ -571,18 +821,37 @@ pub fn compute(
         groups.push((label, group));
     }
 
-    let (north, sides) = match rooms.split_first() {
-        Some((n, rest)) => (Some(n.clone()), rest.to_vec()),
-        None => (None, Vec::new()),
+    // Many subfolders: stack the doorways into floors (east and west walls
+    // only, so every floor has the same gallery layout). Otherwise one floor, with the
+    // first subfolder straight ahead on the north wall.
+    let floors = if rooms.len() > DOORS_PER_FLOOR {
+        rooms.len().div_ceil(DOORS_PER_FLOOR)
+    } else {
+        1
     };
-    let side_z = |slot: usize| -(SIDE_MARGIN + SIDE_SLOT * (slot as f32 + 0.5));
+    let (north, sides) = match rooms.split_first() {
+        Some((n, rest)) if floors == 1 => (Some(n.clone()), rest.to_vec()),
+        _ => (None, rooms.clone()),
+    };
+    // (floor, index within the floor) of each side doorway.
+    let side_slot = |i: usize| {
+        if floors > 1 {
+            (i / DOORS_PER_FLOOR, i % DOORS_PER_FLOOR)
+        } else {
+            (0, i)
+        }
+    };
+    let ground: Vec<usize> = (0..sides.len()).filter(|i| side_slot(*i).0 == 0).collect();
     let plan = DoorPlan {
         entrance: has_entrance,
         north: north.is_some(),
-        east_z: (0..sides.len()).step_by(2).map(|i| side_z(i / 2)).collect(),
-        west_z: (1..sides.len()).step_by(2).map(|i| side_z(i / 2)).collect(),
+        east_z: ground.iter().filter(|i| *i % 2 == 0).map(|i| side_z(i / 2)).collect(),
+        west_z: ground.iter().filter(|i| *i % 2 == 1).map(|i| side_z(i / 2)).collect(),
+        stairs: floors > 1,
     };
-    let min_depth = (plan.east_z.len() as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN).max(8.0);
+    let side_slots = ground.len().div_ceil(2);
+    let min_depth =
+        (side_slots as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN).max(8.0);
 
     // Use the wall bookcases first and add freestanding rows (making the room
     // deeper, and wider if it needs many rows) only when they run out.
@@ -599,8 +868,10 @@ pub fn compute(
             })
             .unwrap()
     };
-    let (mut width, mut arranged) = (MIN_ROOM_W, arrange(MIN_ROOM_W));
-    if arranged.0 > 2 {
+    // Multi-floor rooms are always wide, so the stairs are not too steep.
+    let first_w = if floors > 1 { MAX_ROOM_W } else { MIN_ROOM_W };
+    let (mut width, mut arranged) = (first_w, arrange(first_w));
+    if arranged.0 > 2 && width < MAX_ROOM_W {
         width = MAX_ROOM_W;
         arranged = arrange(MAX_ROOM_W);
     }
@@ -619,16 +890,18 @@ pub fn compute(
                 pos: point + Vec3::NEG_Z * CORRIDOR_LEN,
                 quarter: 0,
             },
+            floor: 0,
         });
     }
     for (i, e) in sides.into_iter().enumerate() {
+        let (floor, i) = side_slot(i);
         let z = side_z(i / 2);
         let (wall, outward, quarter) = if i % 2 == 0 {
             (Wall::East, Vec3::X, 3)
         } else {
             (Wall::West, Vec3::NEG_X, 1)
         };
-        let point = Vec3::new(outward.x * width / 2.0, 0.0, z);
+        let point = Vec3::new(outward.x * width / 2.0, floor as f32 * FLOOR_H, z);
         doors.push(Door {
             entry: e,
             wall,
@@ -638,6 +911,7 @@ pub fn compute(
                 pos: point + outward * CORRIDOR_LEN,
                 quarter,
             },
+            floor,
         });
     }
 
@@ -646,6 +920,7 @@ pub fn compute(
         width,
         depth,
         has_entrance,
+        floors,
         doors,
         units,
         books,
@@ -730,16 +1005,17 @@ mod tests {
 
     fn overlaps(a: &Aabb, b: &Aabb) -> bool {
         let eps = 1e-3;
-        a.min.x < b.max.x - eps
-            && b.min.x < a.max.x - eps
-            && a.min.z < b.max.z - eps
-            && b.min.z < a.max.z - eps
+        (0..3).all(|i| a.min[i] < b.max[i] - eps && b.min[i] < a.max[i] - eps)
     }
 
-    /// Room interior plus its walls (without the entrance corridor).
-    fn body(l: &RoomLayout, place: Place) -> Aabb {
+    /// Room interior plus its walls, floor and ceiling (without the entrance
+    /// corridor), built with `floors` floors.
+    fn body(l: &RoomLayout, place: Place, floors: usize) -> Aabb {
         let h = l.width / 2.0 + WALL_T;
-        place.aabb(Vec3::new(-h, 0.0, -l.depth - WALL_T), Vec3::new(h, ROOM_H, WALL_T))
+        place.aabb(
+            Vec3::new(-h, -0.1, -l.depth - WALL_T),
+            Vec3::new(h, room_height(floors) + 0.1, WALL_T),
+        )
     }
 
     /// The entrance corridor including its side walls.
@@ -763,7 +1039,9 @@ mod tests {
     }
 
     /// The streaming world relies on a room, its parent and its children
-    /// never overlapping. Check that on real (read-only) directories.
+    /// never overlapping (the room and its parent with all their floors, the
+    /// children with their ground floor only). Check that on real
+    /// (read-only) directories.
     #[test]
     fn room_parent_and_children_do_not_overlap() {
         let mut dirs: Vec<PathBuf> = vec!["/usr".into(), "/usr/share".into(), "/etc".into()];
@@ -772,12 +1050,12 @@ mod tests {
         for dir in dirs.iter().filter(|d| d.is_dir()) {
             let room = compute(dir, false, &always);
             // (name, body, corridor, index of the room the corridor connects to)
-            let mut rooms = vec![(dir.clone(), body(&room, Place::IDENTITY), None)];
+            let mut rooms = vec![(dir.clone(), body(&room, Place::IDENTITY, room.floors), None)];
             for d in &room.doors {
                 let child = compute(&d.entry.path, false, &always);
                 rooms.push((
                     d.entry.path.clone(),
-                    body(&child, d.child_place),
+                    body(&child, d.child_place, 1),
                     Some((corridor(d.child_place), 0)),
                 ));
             }
@@ -786,7 +1064,7 @@ mod tests {
                 if let Some(d) = pl.door_to(dir) {
                     let place = d.child_place.inverse();
                     let idx = rooms.len();
-                    rooms.push((parent.to_path_buf(), body(&pl, place), None));
+                    rooms.push((parent.to_path_buf(), body(&pl, place, pl.floors), None));
                     // The current room's corridor joins it to the parent.
                     rooms[0].2 = Some((corridor(Place::IDENTITY), idx));
                 }
@@ -853,6 +1131,14 @@ mod tests {
                 let b = d.point - side * DOOR_W / 2.0 - d.outward * 1.0 + Vec3::Y * DOOR_H;
                 approaches.push(Aabb { min: a.min(b), max: a.max(b) });
             }
+            // The stairwell and a 1 m aisle around it on the ground floor.
+            if l.has_stairs() {
+                let (z0, z1) = stairwell_z();
+                approaches.push(Aabb {
+                    min: Vec3::new(-hw, 0.0, z0 - 1.0),
+                    max: Vec3::new(-hw + GALLERY_W + 1.0, DOOR_H, z1 + 1.0),
+                });
+            }
 
             for (i, b) in boxes.iter().enumerate() {
                 let eps = 1e-3;
@@ -898,5 +1184,109 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Builds a throwaway folder with `n` subfolders that each become a room
+    /// (they contain nested folders).
+    fn folder_with_rooms(n: usize) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("fv3d-floors-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for i in 0..n {
+            std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn many_subfolders_are_stacked_into_floors() {
+        let root = folder_with_rooms(20);
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+
+        assert_eq!(l.floors, 3);
+        assert_eq!(l.doors.len(), 20);
+        for floor in 0..l.floors {
+            let n = l.doors.iter().filter(|d| d.floor == floor).count();
+            assert!(n <= DOORS_PER_FLOOR, "floor {floor} has {n} doorways");
+        }
+
+        let surfaces = l.surfaces_local(l.floors);
+        let heights = |p: Vec2| -> Vec<f32> {
+            surfaces.iter().filter_map(|s| s.height_at(p)).collect()
+        };
+        let has_height = |p: Vec2, y: f32| heights(p).iter().any(|h| (h - y).abs() < 1e-3);
+
+        // Every doorway can be walked up to on its own floor, and child
+        // rooms sit at the height of their floor.
+        for d in &l.doors {
+            let y = d.floor as f32 * FLOOR_H;
+            assert!((d.point.y - y).abs() < 1e-4 && (d.child_place.pos.y - y).abs() < 1e-4);
+            let approach = d.point - d.outward * (GALLERY_W / 2.0);
+            assert!(has_height(approach.xz(), y), "no floor in front of {:?}", d.entry.name);
+        }
+
+        // Each flight joins its floor's gallery at the bottom and the next
+        // floor's gallery at the top, through openings in the stairwell.
+        let a = l.atrium_half();
+        let stairs = l.stairs(l.floors);
+        assert_eq!(stairs.len(), l.floors - 1);
+        for s in &stairs {
+            let x = (s.x0 + s.x1) / 2.0;
+            let (y0, y1) = (s.from_floor as f32 * FLOOR_H, (s.from_floor + 1) as f32 * FLOOR_H);
+            let (low, high) = (s.low_z, 2.0 * STAIR_CENTER_Z - s.low_z);
+            let out = s.low_end() * (STAIR_WALL_T + 0.5);
+            assert!(has_height(Vec2::new(x, low), y0));
+            assert!(has_height(Vec2::new(x, high), y1));
+            assert!(has_height(Vec2::new(x, low + out), y0));
+            assert!(has_height(Vec2::new(x, high - out), y1));
+            assert!(l.stair_opening(&stairs, s.low_end(), s.lane, s.from_floor));
+            assert!(l.stair_opening(&stairs, -s.low_end(), s.lane, s.from_floor + 1));
+        }
+
+        // The stairwell lies in the west gallery, between the second and
+        // third west doorways (counted from the entrance) of every floor,
+        // clear of the space in front of them.
+        let (z0, z1) = stairwell_z();
+        for floor in 0..l.floors {
+            let mut west: Vec<f32> = l
+                .doors
+                .iter()
+                .filter(|d| d.floor == floor && d.wall == Wall::West)
+                .map(|d| d.point.z)
+                .collect();
+            west.sort_by(|a, b| b.total_cmp(a));
+            if west.len() >= 3 {
+                assert!(west[1] - DOOR_W / 2.0 > z1 + 0.5, "floor {floor}: stairs too near door 2");
+                assert!(west[2] + DOOR_W / 2.0 < z0 - 0.5, "floor {floor}: stairs too near door 3");
+            }
+        }
+        // The stairwell fills the west gallery exactly.
+        assert!((l.lane_x(1).1 + STAIR_WALL_T + a).abs() < 1e-4);
+
+        // No gallery floor reaches into the stairwell: halfway along a
+        // flight there is only ground and stairs, never a floor level.
+        for lane in 0..2 {
+            let (x0, x1) = l.lane_x(lane);
+            let p = Vec2::new((x0 + x1) / 2.0, STAIR_CENTER_Z + STAIR_HALF / 2.0);
+            for h in heights(p) {
+                let k = h / FLOOR_H;
+                assert!(h == 0.0 || (k - k.round()).abs() > 0.1, "floor at {h} in the stairwell");
+            }
+        }
+
+        // The centre is open above the ground floor.
+        let centre = Vec2::new(0.0, -l.depth / 2.0);
+        assert_eq!(heights(centre), vec![0.0]);
+        assert!(a > 1.0);
+    }
+
+    #[test]
+    fn few_subfolders_keep_one_floor() {
+        let root = folder_with_rooms(DOORS_PER_FLOOR);
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(l.floors, 1);
+        assert!(!l.has_stairs());
+        assert!(l.doors.iter().any(|d| d.wall == Wall::North));
     }
 }

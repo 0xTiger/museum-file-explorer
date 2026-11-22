@@ -255,6 +255,9 @@ fn update_path_text(explorer: Res<Explorer>, mut text: Single<&mut Text, With<Pa
             l.shelf_dirs,
             l.doors.len()
         );
+        if l.floors > 1 {
+            s += &format!(", {} floors", l.floors);
+        }
     }
     if !explorer.show_hidden {
         s += "  (hidden files not shown)";
