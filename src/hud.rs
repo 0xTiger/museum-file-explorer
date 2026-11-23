@@ -69,6 +69,7 @@ const CONTROLS: &[&str] = &[
     "J: toggle hidden files",
     "R: reload",
     "Home: go to $HOME",
+    "P: toggle debug view",
     "H: toggle this help",
 ];
 

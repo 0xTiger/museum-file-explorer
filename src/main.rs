@@ -6,6 +6,7 @@
 //!
 //! Usage: file-viewer-3d [DIRECTORY]
 
+mod debug;
 mod fsread;
 mod hud;
 mod imageview;
@@ -42,6 +43,7 @@ fn main() {
             player::PlayerPlugin,
             hud::HudPlugin,
             imageview::ImageViewPlugin,
+            debug::DebugPlugin,
         ))
         .run();
 }

@@ -57,6 +57,7 @@ pub struct WorldPlugin;
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<VisibleRooms>()
+            .init_resource::<PortalDebug>()
             .add_systems(Startup, setup_assets)
             .add_systems(
                 Update,
@@ -193,6 +194,19 @@ pub struct Nearby;
 /// Whether `path` is the current room `cur`, its parent or a child.
 fn is_nearby(cur: &Path, path: &Path) -> bool {
     path == cur || cur.parent() == Some(path) || path.parent() == Some(cur)
+}
+
+/// Data for the debug view (see `debug.rs`), filled in by `cull_rooms`
+/// while `on`.
+#[derive(Resource, Default)]
+pub struct PortalDebug {
+    pub on: bool,
+    /// Doorways looked through this frame, and whether each leads into a
+    /// room (else into a corridor).
+    pub doorways: Vec<([Vec3; 4], bool)>,
+    pub loaded: usize,
+    pub rooms: usize,
+    pub corridors: usize,
 }
 
 /// Rooms the camera can currently see into.
@@ -514,7 +528,10 @@ fn cull_rooms(
     mut visible: ResMut<VisibleRooms>,
     mut visibility: Query<&mut Visibility>,
     nearby: Query<Has<Nearby>>,
+    mut debug: ResMut<PortalDebug>,
 ) {
+    let debug = &mut *debug;
+    debug.doorways.clear();
     let (camera, tf) = *camera;
     let eye = tf.translation;
     let clip_from_world = camera.clip_from_view() * tf.to_matrix().inverse();
@@ -550,6 +567,9 @@ fn cull_rooms(
                     && a.x < b.x
                     && a.y < b.y
                 {
+                    if debug.on {
+                        debug.doorways.push((portal.corners, matches!(portal.to, Cell::Room(_))));
+                    }
                     stack.push((portal.to.clone(), a, b, depth + 1));
                 }
             }
@@ -578,6 +598,11 @@ fn cull_rooms(
             }
             _ => {}
         }
+    }
+    if debug.on {
+        debug.loaded = explorer.spawned.len();
+        debug.corridors = seen.iter().filter(|c| matches!(c, Cell::Corridor(_))).count();
+        debug.rooms = seen.len() - debug.corridors;
     }
     let rooms: HashSet<PathBuf> = seen
         .into_iter()
