@@ -298,7 +298,13 @@ fn update_labels(
         let screen = camera.world_to_viewport(cam_tf, label.anchor).ok();
 
         match screen {
-            Some(screen) if in_front && dist < range && visible_rooms.0.contains(&label.room) => {
+            Some(screen)
+                if in_front
+                    && dist < range
+                    && camera
+                        .world_to_ndc(cam_tf, label.anchor)
+                        .is_some_and(|ndc| visible_rooms.shows(&label.room, ndc.truncate())) =>
+            {
                 // Top-left corner in logical pixels, snapped to whole
                 // physical pixels like the layout would, so text stays crisp.
                 let scale = computed.inverse_scale_factor.recip();

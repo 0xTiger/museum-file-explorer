@@ -10,24 +10,32 @@
 //! that are no longer known are despawned.
 //!
 //! Each frame, the doorways are followed from the current room again, this
-//! time narrowing the visible part of the screen at each doorway, and only
-//! the rooms seen this way are drawn. A room's entrance corridor is a cell of
-//! its own between two doorways (one in the parent's wall, one in the
-//! room's), so a doorway seen at a slant shows the corridor but not the room
-//! behind it.
+//! time narrowing the visible part of the screen (the "window") at each
+//! doorway, and only the rooms seen this way are drawn. A room's entrance
+//! corridor is a cell of its own between two doorways (one in the parent's
+//! wall, one in the room's), so a doorway seen at a slant shows the corridor
+//! but not the room behind it.
 //!
-//! Only the current room and its ancestors are built with all their floors;
-//! other rooms get their ground floor only: children on neighbouring floors
-//! of a multi-floor room are stacked above each other, and a tall child
-//! would otherwise reach into the one above.
+//! Rooms are drawn clipped to their window (see `portal_clip.wesl`), so
+//! rooms that overlap in space don't show through each other's doorways.
+//! This matters most for multi-floor rooms: children on neighbouring floors
+//! of a multi-floor room are stacked above each other, so a tall child
+//! reaches into the ones above it. Apart from the drawing, the parts of a
+//! room that reach into a sibling (its "stacked" floors) only count while
+//! the room is current or an ancestor of it: its ceiling lights move down to
+//! its ground floor, and the player can't enter it through them.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::mesh::{Indices, MeshTag, PrimitiveTopology};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
+use bevy::render::render_resource::AsBindGroup;
+use bevy::render::storage::ShaderBuffer;
+use bevy::shader::ShaderRef;
 
 use crate::fsread::FsEntry;
 use crate::layout::{self, *};
@@ -51,12 +59,62 @@ const ENTRY_NOTE_Z: f32 = 1.5;
 const FRAME_W: f32 = 0.14;
 /// Thickness of the gallery floors.
 const SLAB_T: f32 = 0.15;
+/// Most edges of a window outline passed to the shader; longer outlines
+/// lose their shortest edges, which only makes the window larger.
+const MAX_EDGES: usize = 11;
+/// `vec4`s per window in the shader's buffer: a header and the edges. Must
+/// match `SLOT_STRIDE` in `portal_clip.wesl`.
+const SLOT_STRIDE: usize = MAX_EDGES + 1;
+/// Windows in the shader's buffer: two per spawned room (room and corridor),
+/// with room to spare, and slot 0, which is never clipped.
+const SLOTS: usize = 4 * MAX_ROOMS + 1;
+/// The whole screen in NDC, counter-clockwise.
+const SCREEN: [Vec2; 4] = [
+    Vec2::new(-1.0, -1.0),
+    Vec2::new(1.0, -1.0),
+    Vec2::new(1.0, 1.0),
+    Vec2::new(-1.0, 1.0),
+];
+
+/// Room geometry's material: a `StandardMaterial` drawn only inside its
+/// cell's window.
+type RoomMaterial = ExtendedMaterial<StandardMaterial, PortalClip>;
+type Mat = Handle<RoomMaterial>;
+/// Boxes grouped by material, each with a vertex colour.
+type Groups = Vec<(Mat, Vec<(Transform, [f32; 4])>)>;
+
+/// The window outlines of all cells (see `portal_clip.wesl`), shared by all
+/// room materials.
+#[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
+struct PortalClip {
+    #[storage(100, read_only)]
+    windows: Handle<ShaderBuffer>,
+}
+
+impl MaterialExtension for PortalClip {
+    fn fragment_shader() -> ShaderRef {
+        "embedded://file_viewer_3d/portal_clip.wesl".into()
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+}
+
+/// The buffer behind `PortalClip::windows`, and what was last written to it.
+#[derive(Resource)]
+struct ClipWindows {
+    buffer: Handle<ShaderBuffer>,
+    data: Vec<[f32; 4]>,
+}
 
 pub struct WorldPlugin;
 
 impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<VisibleRooms>()
+        bevy::asset::embedded_asset!(app, "portal_clip.wesl");
+        app.add_plugins(MaterialPlugin::<RoomMaterial>::default())
+            .init_resource::<VisibleRooms>()
             .init_resource::<PortalDebug>()
             .add_systems(Startup, setup_assets)
             .add_systems(
@@ -88,18 +146,25 @@ pub struct Explorer {
     layouts: HashMap<PathBuf, Arc<RoomLayout>>,
     spawned: HashMap<PathBuf, Spawned>,
     despawn_all: bool,
+    /// Unused window slots (see `ClipWindows`).
+    free_slots: Vec<u32>,
 }
 
-/// A spawned room's entities and the number of floors it was built with.
+/// A spawned room's entities.
 struct Spawned {
     root: Entity,
     /// Parent of the room's meshes, hidden when the room can't be seen.
     meshes: Entity,
     /// Parent of the entrance corridor's meshes, likewise.
     corridor: Entity,
-    /// Parent of the room's lights.
+    /// Parent of the room's lights, under its ceiling.
     lights: Entity,
-    floors: usize,
+    /// Parent of the same lights under its ground floor's ceiling height,
+    /// used instead when its upper floors are stacked (see the module docs).
+    low_lights: Entity,
+    /// Window slots of the room's and corridor's meshes (`MeshTag`).
+    room_slot: u32,
+    corridor_slot: u32,
 }
 
 /// A space the camera can see through doorways: a room, or the entrance
@@ -124,13 +189,19 @@ struct Portal {
     to: Cell,
     /// World-space corners of the opening, on a wall's inner surface.
     corners: [Vec3; 4],
+    /// The same on the wall's other surface: what is seen through the
+    /// doorway includes the sides of the opening.
+    far_corners: [Vec3; 4],
     /// Normal pointing back into the cell the doorway leads out of.
     inward: Vec3,
 }
 
 impl Portal {
+    /// The opening through the wall's thickness.
     fn bounds(&self) -> Aabb {
-        corners_aabb(&self.corners)
+        let mut corners = self.corners.to_vec();
+        corners.extend(self.far_corners);
+        corners_aabb(&corners)
     }
 }
 
@@ -163,25 +234,30 @@ fn link_child(
     let child = &door.entry.path;
     let child_place = parent_place.compose(door.child_place);
     let (room, corridor) = (Cell::Room(child.clone()), Cell::Corridor(child.clone()));
-    let mut add = |a: Cell, b: Cell, corners: [Vec3; 4], into_a: Vec3| {
+    // `into_a` is the normal into `a`; the wall spans `corners` (one of its
+    // surfaces) to `corners + thickness`.
+    let mut add = |a: Cell, b: Cell, corners: [Vec3; 4], thickness: Vec3, into_a: Vec3| {
+        let far_corners = corners.map(|c| c + thickness);
         portals.entry(a.clone()).or_default().push(Portal {
             to: b.clone(),
             corners,
+            far_corners,
             inward: into_a,
         });
         portals.entry(b).or_default().push(Portal {
             to: a,
             corners,
+            far_corners,
             inward: -into_a,
         });
     };
     let outer = doorway_corners(parent_place, door.point, door.outward);
     let outward = Place::rotate(parent_place.quarter, door.outward);
-    add(Cell::Room(parent.to_path_buf()), corridor.clone(), outer, -outward);
+    add(Cell::Room(parent.to_path_buf()), corridor.clone(), outer, outward * WALL_T, -outward);
     // The child's entrance is at its local origin, facing +z (into the corridor).
     let inner = doorway_corners(child_place, Vec3::ZERO, Vec3::Z);
     let into_corridor = Place::rotate(child_place.quarter, Vec3::Z);
-    add(corridor, room, inner, into_corridor);
+    add(corridor, room, inner, into_corridor * WALL_T, into_corridor);
     corners_aabb(&outer).distance(pos)
 }
 
@@ -209,9 +285,17 @@ pub struct PortalDebug {
     pub corridors: usize,
 }
 
-/// Rooms the camera can currently see into.
+/// Rooms the camera can currently see into, with their windows (convex
+/// polygons in NDC).
 #[derive(Resource, Default)]
-pub struct VisibleRooms(pub HashSet<PathBuf>);
+pub struct VisibleRooms(HashMap<PathBuf, Vec<Vec2>>);
+
+impl VisibleRooms {
+    /// Whether `room` can be seen at screen position `ndc`.
+    pub fn shows(&self, room: &Path, ndc: Vec2) -> bool {
+        self.0.get(room).is_some_and(|w| polygon_contains(w, ndc))
+    }
+}
 
 impl Explorer {
     pub fn new(start: PathBuf) -> Self {
@@ -225,6 +309,7 @@ impl Explorer {
             layouts: HashMap::new(),
             spawned: HashMap::new(),
             despawn_all: false,
+            free_slots: (1..SLOTS as u32).rev().collect(),
         };
         e.restart(start);
         e
@@ -258,12 +343,39 @@ impl Explorer {
         self.layouts.get(path)
     }
 
-    /// Floors a known room should be built with (see the module docs).
-    fn floors_for(&self, path: &Path, l: &RoomLayout) -> usize {
-        if self.current.starts_with(path) {
-            l.floors
-        } else {
-            1
+    /// Floors of a known room that don't reach into a sibling stacked above
+    /// it (see the module docs): all of them for the current room and its
+    /// ancestors, and for rooms with no sibling above.
+    fn free_floors(&self, path: &Path, l: &RoomLayout) -> usize {
+        if l.floors < 2 || self.current.starts_with(path) {
+            return l.floors;
+        }
+        let Some(pl) = path.parent().and_then(|p| self.layouts.get(p)) else {
+            return l.floors;
+        };
+        let Some(door) = pl.door_to(path) else {
+            return l.floors;
+        };
+        pl.doors
+            .iter()
+            .filter(|o| {
+                o.wall == door.wall
+                    && (o.point.z - door.point.z).abs() < 0.01
+                    && o.floor > door.floor
+            })
+            .map(|o| o.floor - door.floor)
+            .min()
+            .map_or(l.floors, |f| f.min(l.floors))
+    }
+
+    /// A free window slot, or 0 (never clipped) if there is none left.
+    fn alloc_slot(&mut self) -> u32 {
+        self.free_slots.pop().unwrap_or(0)
+    }
+
+    fn free_slot(&mut self, slot: u32) {
+        if slot != 0 {
+            self.free_slots.push(slot);
         }
     }
 
@@ -307,22 +419,35 @@ pub struct WorldLabel {
 
 #[derive(Resource)]
 struct Assets3d {
-    floor: Handle<StandardMaterial>,
-    wall: Handle<StandardMaterial>,
-    ceiling: Handle<StandardMaterial>,
-    wood: Handle<StandardMaterial>,
-    trim: Handle<StandardMaterial>,
-    lamp: Handle<StandardMaterial>,
+    floor: Mat,
+    wall: Mat,
+    ceiling: Mat,
+    wood: Mat,
+    trim: Mat,
+    lamp: Mat,
     /// White material for books; their colours come from vertex colours.
-    book: Handle<StandardMaterial>,
+    book: Mat,
 }
 
 fn setup_assets(
     mut commands: Commands,
-    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut materials: ResMut<Assets<RoomMaterial>>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    let data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
+    let buffer = buffers.add(ShaderBuffer::from(data.clone()));
+    let extension = PortalClip {
+        windows: buffer.clone(),
+    };
+    commands.insert_resource(ClipWindows { buffer, data });
+    let mut add = |base: StandardMaterial| {
+        materials.add(RoomMaterial {
+            base,
+            extension: extension.clone(),
+        })
+    };
     let mut mat = |color: Color, roughness: f32| {
-        materials.add(StandardMaterial {
+        add(StandardMaterial {
             base_color: color,
             perceptual_roughness: roughness,
             ..default()
@@ -338,7 +463,7 @@ fn setup_assets(
         book: mat(Color::WHITE, 0.85),
     };
     let assets = Assets3d {
-        lamp: materials.add(StandardMaterial {
+        lamp: add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.9, 0.7),
             emissive: LinearRgba::rgb(6.0, 4.5, 2.5),
             ..default()
@@ -370,8 +495,7 @@ fn detect_current(mut explorer: ResMut<Explorer>, player: Single<&Transform, Wit
         else {
             return false;
         };
-        let floors = explorer.spawned.get(path).map_or(l.floors, |s| s.floors);
-        room_walkable(l, *place, floors)
+        room_walkable(l, *place, explorer.free_floors(path, l))
             .iter()
             .any(|b| b.contains_xz(pos) && pos.y >= b.min.y - 0.3 && pos.y < b.max.y)
     };
@@ -429,8 +553,7 @@ fn refresh_known(mut explorer: ResMut<Explorer>, player: Single<&Transform, With
         let Some(l) = layout(explorer, &path) else {
             continue;
         };
-        let floors = explorer.floors_for(&path, &l);
-        for door in l.doors.iter().filter(|d| d.floor < floors) {
+        for door in &l.doors {
             let child = &door.entry.path;
             if !places.contains_key(child) {
                 let d = dist.max(link_child(&mut portals, &path, place, door, pos));
@@ -464,25 +587,19 @@ fn stream_rooms(
 ) {
     let explorer = &mut *explorer;
 
-    // Despawn rooms that are no longer known, built with the wrong number
-    // of floors, or everything after a reload.
+    // Despawn rooms that are no longer known, or everything after a reload.
     let despawn_all = std::mem::take(&mut explorer.despawn_all);
     let gone: HashSet<PathBuf> = explorer
         .spawned
-        .iter()
-        .filter(|(path, s)| {
-            despawn_all
-                || !explorer.places.contains_key(*path)
-                || explorer
-                    .layouts
-                    .get(*path)
-                    .is_none_or(|l| s.floors != explorer.floors_for(path, l))
-        })
-        .map(|(path, _)| path.clone())
+        .keys()
+        .filter(|path| despawn_all || !explorer.places.contains_key(*path))
+        .cloned()
         .collect();
     for path in &gone {
         if let Some(s) = explorer.spawned.remove(path) {
             commands.entity(s.root).despawn();
+            explorer.free_slot(s.room_slot);
+            explorer.free_slot(s.corridor_slot);
         }
     }
     for (e, label) in &labels {
@@ -509,18 +626,20 @@ fn stream_rooms(
 
     for path in chosen {
         let layout = explorer.layout(&path);
-        let floors = explorer.floors_for(&path, &layout);
         let place = explorer.places[&path];
-        let s = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, floors);
+        let slots = (explorer.alloc_slot(), explorer.alloc_slot());
+        let s = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, slots);
         explorer.spawned.insert(path, s);
     }
 }
 
 /// Shows only the rooms the camera can see into: starting from the current
 /// room, follows each doorway that is in front of the camera, narrowing the
-/// visible screen rectangle to the doorway's on-screen extent, until the
-/// rectangle is empty. Also marks the `Nearby` rooms, whose lights stay on
-/// regardless of view, so lighting doesn't change as you turn.
+/// visible part of the screen (the window) to the doorway's outline on
+/// screen, until it is empty. Each room is then drawn clipped to its window
+/// (see `portal_clip.wesl`). Also marks the `Nearby` rooms, whose lights stay
+/// on regardless of view, so lighting doesn't change as you turn.
+#[allow(clippy::too_many_arguments)]
 fn cull_rooms(
     mut commands: Commands,
     explorer: Res<Explorer>,
@@ -529,6 +648,8 @@ fn cull_rooms(
     mut visibility: Query<&mut Visibility>,
     nearby: Query<Has<Nearby>>,
     mut debug: ResMut<PortalDebug>,
+    mut clip: ResMut<ClipWindows>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
     let debug = &mut *debug;
     debug.doorways.clear();
@@ -546,48 +667,82 @@ fn cull_rooms(
     } else {
         Cell::Room(cur.to_path_buf())
     };
-    let mut seen = HashSet::new();
-    let mut stack = vec![(start, Vec2::NEG_ONE, Vec2::ONE, 0)];
-    while let Some((cell, lo, hi, depth)) = stack.pop() {
+    // Window of each cell seen, as a convex polygon in NDC.
+    let mut windows: HashMap<Cell, Vec<Vec2>> = HashMap::new();
+    let mut stack = vec![(start.clone(), SCREEN.to_vec(), 0)];
+    while let Some((cell, window, depth)) = stack.pop() {
+        if windows.contains_key(&cell) {
+            continue;
+        }
         if depth < MAX_PORTAL_DEPTH {
             for portal in explorer.portals.get(&cell).into_iter().flatten() {
-                if seen.contains(&portal.to) || !explorer.spawned.contains_key(portal.to.path()) {
+                if windows.contains_key(&portal.to) || !explorer.spawned.contains_key(portal.to.path()) {
                     continue;
                 }
-                let window = if portal.bounds().distance(eye) < PORTAL_NEAR {
-                    Some((lo, hi))
-                } else if (eye - portal.bounds().center()).dot(portal.inward) <= 0.0 {
+                let bounds = portal.bounds();
+                let next = if bounds.distance(eye) < PORTAL_NEAR {
+                    window.clone()
+                } else if (eye - bounds.center()).dot(portal.inward) <= 0.0 {
                     // Seen from behind.
-                    None
+                    continue;
                 } else {
-                    screen_rect(clip_from_world, &portal.corners)
-                        .map(|(a, b)| (a.max(lo), b.min(hi)))
+                    let outline = convex_hull(
+                        screen_points(clip_from_world, &portal.corners)
+                            .into_iter()
+                            .chain(screen_points(clip_from_world, &portal.far_corners))
+                            .collect(),
+                    );
+                    clip_polygon(&outline, &window)
                 };
-                if let Some((a, b)) = window
-                    && a.x < b.x
-                    && a.y < b.y
-                {
+                if polygon_area(&next) > 1e-7 {
                     if debug.on {
                         debug.doorways.push((portal.corners, matches!(portal.to, Cell::Room(_))));
                     }
-                    stack.push((portal.to.clone(), a, b, depth + 1));
+                    stack.push((portal.to.clone(), next, depth + 1));
                 }
             }
         }
-        seen.insert(cell);
+        windows.insert(cell, window);
+    }
+
+    // The windows for the shader. The cell the camera is in isn't clipped.
+    let mut data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
+    let mut write = |slot: u32, cell: Cell| {
+        if let Some(window) = windows.get(&cell).filter(|_| slot != 0 && cell != start) {
+            write_window(&mut data[slot as usize * SLOT_STRIDE..][..SLOT_STRIDE], window);
+        }
+    };
+    for (path, s) in &explorer.spawned {
+        write(s.room_slot, Cell::Room(path.clone()));
+        write(s.corridor_slot, Cell::Corridor(path.clone()));
+    }
+    if data != clip.data
+        && let Some(mut buffer) = buffers.get_mut(&clip.buffer)
+        && let Some(gpu) = buffer.cast_slice_mut::<[f32; 4]>()
+    {
+        gpu.copy_from_slice(&data);
+        clip.data = data;
     }
 
     let show = |on: bool| if on { Visibility::Inherited } else { Visibility::Hidden };
     for (path, s) in &explorer.spawned {
         if let Ok(mut v) = visibility.get_mut(s.meshes) {
-            v.set_if_neq(show(seen.contains(&Cell::Room(path.clone()))));
+            v.set_if_neq(show(windows.contains_key(&Cell::Room(path.clone()))));
         }
         if let Ok(mut v) = visibility.get_mut(s.corridor) {
-            v.set_if_neq(show(seen.contains(&Cell::Corridor(path.clone()))));
+            v.set_if_neq(show(windows.contains_key(&Cell::Corridor(path.clone()))));
         }
         let near = is_nearby(cur, path);
+        // Lights under the ceiling of stacked floors would light the
+        // sibling above instead.
+        let stacked = explorer
+            .cached_layout(path)
+            .is_some_and(|l| explorer.free_floors(path, l) < l.floors);
         if let Ok(mut v) = visibility.get_mut(s.lights) {
-            v.set_if_neq(show(near));
+            v.set_if_neq(show(near && !stacked));
+        }
+        if let Ok(mut v) = visibility.get_mut(s.low_lights) {
+            v.set_if_neq(show(near && stacked));
         }
         match nearby.get(s.root) {
             Ok(false) if near => {
@@ -601,13 +756,13 @@ fn cull_rooms(
     }
     if debug.on {
         debug.loaded = explorer.spawned.len();
-        debug.corridors = seen.iter().filter(|c| matches!(c, Cell::Corridor(_))).count();
-        debug.rooms = seen.len() - debug.corridors;
+        debug.corridors = windows.keys().filter(|c| matches!(c, Cell::Corridor(_))).count();
+        debug.rooms = windows.len() - debug.corridors;
     }
-    let rooms: HashSet<PathBuf> = seen
+    let rooms: HashMap<PathBuf, Vec<Vec2>> = windows
         .into_iter()
-        .filter_map(|c| match c {
-            Cell::Room(p) => Some(p),
+        .filter_map(|(c, w)| match c {
+            Cell::Room(p) => Some((p, w)),
             Cell::Corridor(_) => None,
         })
         .collect();
@@ -616,36 +771,120 @@ fn cull_rooms(
     }
 }
 
-/// Screen extent (NDC min/max) of a convex polygon, clipped against the
-/// camera plane so parts behind the camera don't wrap around. `None` if it
-/// is entirely behind the camera.
-fn screen_rect(clip_from_world: Mat4, corners: &[Vec3; 4]) -> Option<(Vec2, Vec2)> {
+/// Writes a window into its slot of the shader's buffer: a header with the
+/// number of edges, then each edge as a normalised line equation, positive
+/// inside. Keeps the longest edges if there are too many.
+fn write_window(slot: &mut [[f32; 4]], window: &[Vec2]) {
+    let mut edges: Vec<(f32, [f32; 4])> = (0..window.len())
+        .filter_map(|i| {
+            let (a, b) = (window[i], window[(i + 1) % window.len()]);
+            let len = (b - a).length();
+            let n = (b - a).perp() / len;
+            (len > 1e-6).then_some((len, [n.x, n.y, -n.dot(a), 0.0]))
+        })
+        .collect();
+    edges.sort_by(|a, b| b.0.total_cmp(&a.0));
+    edges.truncate(MAX_EDGES);
+    slot[0] = [edges.len() as f32, 0.0, 0.0, 0.0];
+    for (dst, (_, e)) in slot[1..].iter_mut().zip(edges) {
+        *dst = e;
+    }
+}
+
+/// Screen positions (NDC) of the corners of a convex polygon, clipped
+/// against the camera plane so parts behind the camera don't wrap around.
+/// Empty if it is entirely behind the camera.
+fn screen_points(clip_from_world: Mat4, corners: &[Vec3; 4]) -> Vec<Vec2> {
     const MIN_W: f32 = 1e-3;
     let clip = corners.map(|c| clip_from_world * c.extend(1.0));
-    let (mut lo, mut hi) = (Vec2::MAX, Vec2::MIN);
-    let mut add = |p: Vec4| {
-        let ndc = p.xy() / p.w;
-        lo = lo.min(ndc);
-        hi = hi.max(ndc);
-    };
+    let mut out = Vec::with_capacity(5);
     for i in 0..4 {
         let (a, b) = (clip[i], clip[(i + 1) % 4]);
         if a.w > MIN_W {
-            add(a);
+            out.push(a.xy() / a.w);
         }
         if (a.w > MIN_W) != (b.w > MIN_W) {
-            add(a.lerp(b, (MIN_W - a.w) / (b.w - a.w)));
+            let p = a.lerp(b, (MIN_W - a.w) / (b.w - a.w));
+            out.push(p.xy() / p.w);
         }
     }
-    (lo.x <= hi.x).then_some((lo, hi))
+    out
+}
+
+/// Convex hull of points, counter-clockwise (monotone chain).
+fn convex_hull(mut points: Vec<Vec2>) -> Vec<Vec2> {
+    points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    points.dedup();
+    if points.len() < 3 {
+        return points;
+    }
+    let mut hull: Vec<Vec2> = Vec::with_capacity(points.len() + 1);
+    for pass in [false, true] {
+        let start = hull.len();
+        let ordered: Box<dyn Iterator<Item = &Vec2>> =
+            if pass { Box::new(points.iter().rev()) } else { Box::new(points.iter()) };
+        for &p in ordered {
+            while hull.len() >= start + 2 {
+                let (a, b) = (hull[hull.len() - 2], hull[hull.len() - 1]);
+                if (b - a).perp_dot(p - a) > 0.0 {
+                    break;
+                }
+                hull.pop();
+            }
+            hull.push(p);
+        }
+        hull.pop();
+    }
+    hull
+}
+
+/// The part of convex polygon `poly` inside convex polygon `window`, both
+/// counter-clockwise (Sutherland-Hodgman).
+fn clip_polygon(poly: &[Vec2], window: &[Vec2]) -> Vec<Vec2> {
+    let mut out = poly.to_vec();
+    for i in 0..window.len() {
+        if out.is_empty() {
+            break;
+        }
+        let (a, b) = (window[i], window[(i + 1) % window.len()]);
+        let side = |p: Vec2| (b - a).perp_dot(p - a);
+        let input = std::mem::take(&mut out);
+        for j in 0..input.len() {
+            let (p, q) = (input[j], input[(j + 1) % input.len()]);
+            let (sp, sq) = (side(p), side(q));
+            if sp >= 0.0 {
+                out.push(p);
+            }
+            if (sp >= 0.0) != (sq >= 0.0) {
+                out.push(p + (q - p) * (sp / (sp - sq)));
+            }
+        }
+    }
+    out
+}
+
+/// Area of a counter-clockwise polygon (0 for fewer than three corners).
+fn polygon_area(poly: &[Vec2]) -> f32 {
+    (0..poly.len())
+        .map(|i| poly[i].perp_dot(poly[(i + 1) % poly.len()]))
+        .sum::<f32>()
+        / 2.0
+}
+
+/// Whether `p` is inside a counter-clockwise convex polygon.
+fn polygon_contains(poly: &[Vec2], p: Vec2) -> bool {
+    (0..poly.len()).all(|i| {
+        let (a, b) = (poly[i], poly[(i + 1) % poly.len()]);
+        (b - a).perp_dot(p - a) >= 0.0
+    })
 }
 
 /// Collects the pieces of a room before spawning them.
 struct Builder {
     place: Place,
-    meshes: Vec<(Transform, Handle<StandardMaterial>)>,
+    meshes: Vec<(Transform, Mat)>,
     /// Boxes of the entrance corridor, drawn separately (see `cull_rooms`).
-    corridor: Vec<(Transform, Handle<StandardMaterial>)>,
+    corridor: Vec<(Transform, Mat)>,
     /// Whether `block` currently adds to `corridor`.
     in_corridor: bool,
     solids: Vec<Aabb>,
@@ -654,7 +893,7 @@ struct Builder {
 
 impl Builder {
     /// Adds a box given by room-local min/max corners.
-    fn block(&mut self, min: Vec3, max: Vec3, mat: &Handle<StandardMaterial>, solid: bool) {
+    fn block(&mut self, min: Vec3, max: Vec3, mat: &Mat, solid: bool) {
         let size = max - min;
         if size.min_element() <= 0.0 {
             return;
@@ -679,7 +918,7 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn railing(
         &mut self,
-        mat: &Handle<StandardMaterial>,
+        mat: &Mat,
         y: f32,
         along_x: bool,
         fixed: f32,
@@ -714,7 +953,7 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn wall(
         &mut self,
-        mat: &Handle<StandardMaterial>,
+        mat: &Mat,
         y0: f32,
         height: f32,
         solid: bool,
@@ -739,8 +978,8 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn wall_band(
         &mut self,
-        mat: &Handle<StandardMaterial>,
-        floor: &Handle<StandardMaterial>,
+        mat: &Mat,
+        floor: &Mat,
         y0: f32,
         height: f32,
         along_x: bool,
@@ -773,7 +1012,7 @@ impl Builder {
     #[allow(clippy::too_many_arguments)]
     fn wall_cut(
         &mut self,
-        mat: &Handle<StandardMaterial>,
+        mat: &Mat,
         y0: f32,
         height: f32,
         solid: bool,
@@ -1059,9 +1298,9 @@ fn spawn_room(
     mesh_assets: &mut Assets<Mesh>,
     l: &RoomLayout,
     place: Place,
-    floors: usize,
+    (room_slot, corridor_slot): (u32, u32),
 ) -> Spawned {
-    let floors = floors.clamp(1, l.floors);
+    let floors = l.floors.max(1);
     let (b, lights) = build_room(assets, l, place, floors);
 
     // Spawn everything under one root entity.
@@ -1098,34 +1337,46 @@ fn spawn_room(
         groups.push((assets.book.clone(), books));
     }
 
-    let mut spawn_meshes = |groups: Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)>| {
+    let mut spawn_meshes = |groups: Groups, slot: u32| {
         commands
             .spawn((ChildOf(root), Transform::default(), Visibility::default()))
             .with_children(|p| {
                 for (mat, boxes) in groups {
-                    p.spawn((Mesh3d(mesh_assets.add(boxes_mesh(&boxes))), MeshMaterial3d(mat)));
+                    p.spawn((
+                        Mesh3d(mesh_assets.add(boxes_mesh(&boxes))),
+                        MeshMaterial3d(mat),
+                        MeshTag::new(slot),
+                    ));
                 }
             })
             .id()
     };
-    let meshes = spawn_meshes(groups);
-    let corridor = spawn_meshes(group_by_material(corridor));
-    let lights_root = commands
-        .spawn((ChildOf(root), Transform::default(), Visibility::default()))
-        .with_children(|p| {
-            for light in lights {
-                p.spawn((
-                    PointLight {
-                        color: Color::srgb(1.0, 0.85, 0.65),
-                        intensity: 700_000.0,
-                        range: 16.0,
-                        ..default()
-                    },
-                    Transform::from_translation(light),
-                ));
-            }
-        })
-        .id();
+    let meshes = spawn_meshes(groups, room_slot);
+    let corridor = spawn_meshes(group_by_material(corridor), corridor_slot);
+    let mut spawn_lights = |at: &mut dyn Iterator<Item = Vec3>, visibility: Visibility| {
+        commands
+            .spawn((ChildOf(root), Transform::default(), visibility))
+            .with_children(|p| {
+                for light in at {
+                    p.spawn((
+                        PointLight {
+                            color: Color::srgb(1.0, 0.85, 0.65),
+                            intensity: 700_000.0,
+                            range: 16.0,
+                            ..default()
+                        },
+                        Transform::from_translation(light),
+                    ));
+                }
+            })
+            .id()
+    };
+    let low = room_height(1) - (room_height(floors) - lights.first().map_or(0.0, |p| p.y));
+    let low_lights = spawn_lights(
+        &mut lights.iter().filter(|_| floors > 1).map(|p| p.with_y(low)),
+        Visibility::Hidden,
+    );
+    let lights_root = spawn_lights(&mut lights.into_iter(), Visibility::default());
 
     commands.entity(root).with_children(|p| {
         for book in &l.books {
@@ -1179,15 +1430,17 @@ fn spawn_room(
         meshes,
         corridor,
         lights: lights_root,
-        floors,
+        low_lights,
+        room_slot,
+        corridor_slot,
     }
 }
 
 /// Boxes grouped by material, each with a white vertex colour.
 fn group_by_material(
-    boxes: Vec<(Transform, Handle<StandardMaterial>)>,
-) -> Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)> {
-    let mut groups: Vec<(Handle<StandardMaterial>, Vec<(Transform, [f32; 4])>)> = Vec::new();
+    boxes: Vec<(Transform, Mat)>,
+) -> Groups {
+    let mut groups: Groups = Vec::new();
     for (tf, mat) in boxes {
         match groups.iter_mut().find(|(m, _)| *m == mat) {
             Some((_, g)) => g.push((tf, [1.0; 4])),
@@ -1329,11 +1582,12 @@ mod tests {
         }
     }
 
-    /// A doorway's screen rectangle: exact in front of the camera, nothing
+    /// A doorway's screen outline: exact in front of the camera, nothing
     /// behind it, and unbounded towards the side where it passes the camera.
     #[test]
-    fn screen_rect_clips_at_camera() {
+    fn screen_points_clip_at_camera() {
         // Camera at the origin looking down -z, as Bevy's perspective sets up.
+        #[allow(deprecated)]
         let proj = Mat4::perspective_infinite_reverse_rh(1.0, 1.0, 0.1);
         let quad = |z0: f32, z1: f32, x0: f32, x1: f32| {
             [
@@ -1343,13 +1597,80 @@ mod tests {
                 Vec3::new(x0, 1.0, z0),
             ]
         };
-        let (lo, hi) = screen_rect(proj, &quad(-5.0, -5.0, -1.0, 1.0)).unwrap();
-        assert!(lo.x < 0.0 && hi.x > 0.0 && lo.y < 0.0 && hi.y > 0.0);
-        assert!(hi.x < 1.0 && hi.y < 1.0);
-        assert!(screen_rect(proj, &quad(5.0, 5.0, -1.0, 1.0)).is_none());
+        let pts = convex_hull(screen_points(proj, &quad(-5.0, -5.0, -1.0, 1.0)));
+        assert_eq!(pts.len(), 4);
+        assert!(polygon_contains(&pts, Vec2::ZERO));
+        assert!(pts.iter().all(|p| p.abs().max_element() < 1.0));
+        assert!(polygon_area(&pts) > 0.0);
+        assert!(screen_points(proj, &quad(5.0, 5.0, -1.0, 1.0)).is_empty());
         // A wall to the right running from behind the camera to in front.
-        let (lo, hi) = screen_rect(proj, &quad(2.0, -2.0, 1.0, 1.0)).unwrap();
-        assert!(lo.x > 0.0 && hi.x > 100.0);
+        let pts = screen_points(proj, &quad(2.0, -2.0, 1.0, 1.0));
+        assert!(pts.iter().all(|p| p.x > 0.0) && pts.iter().any(|p| p.x > 100.0));
+    }
+
+    /// Windows narrow to the overlap, and their shader encoding keeps
+    /// exactly the inside.
+    #[test]
+    fn windows_clip_and_encode() {
+        let square = |lo: f32, hi: f32| {
+            vec![Vec2::new(lo, lo), Vec2::new(hi, lo), Vec2::new(hi, hi), Vec2::new(lo, hi)]
+        };
+        let w = clip_polygon(&square(-0.5, 0.5), &square(0.0, 2.0));
+        assert!((polygon_area(&w) - 0.25).abs() < 1e-6);
+        assert!(polygon_area(&clip_polygon(&square(-0.5, -0.1), &square(0.0, 1.0))) < 1e-9);
+        // A triangle: the hull of a square's corners and a point inside it.
+        let tri = convex_hull(vec![Vec2::ZERO, Vec2::X, Vec2::Y, Vec2::splat(0.2)]);
+        assert_eq!(tri.len(), 3);
+        assert!(polygon_area(&tri) > 0.0);
+
+        let mut slot = [[0.0; 4]; SLOT_STRIDE];
+        write_window(&mut slot, &tri);
+        assert_eq!(slot[0][0], 3.0);
+        let inside = |p: Vec2| slot[1..4].iter().all(|e| e[0] * p.x + e[1] * p.y + e[2] >= 0.0);
+        assert!(inside(Vec2::splat(0.1)));
+        assert!(!inside(Vec2::splat(0.6)));
+        assert!(!inside(Vec2::new(-0.1, 0.5)));
+    }
+
+    /// Seen from anywhere in a multi-floor room, the windows of two
+    /// doorways stacked above each other don't overlap, so the rooms behind
+    /// them (which overlap in space) don't show through each other.
+    #[test]
+    fn stacked_doorways_have_disjoint_windows() {
+        let wall_x = 6.0;
+        let doorway = |floor: usize| {
+            let p = Vec3::new(wall_x, floor as f32 * FLOOR_H, -20.0);
+            let corners = doorway_corners(Place::IDENTITY, p, Vec3::X);
+            let far = corners.map(|c| c + Vec3::X * WALL_T);
+            (corners, far)
+        };
+        let eyes = [
+            Vec3::new(4.0, EYE_HEIGHT, -20.0),
+            Vec3::new(-5.0, EYE_HEIGHT, -5.0),
+            Vec3::new(3.5, FLOOR_H + EYE_HEIGHT, -30.0),
+            Vec3::new(4.5, 2.0 * FLOOR_H + EYE_HEIGHT, -12.0),
+        ];
+        for eye in eyes {
+            let target = Vec3::new(wall_x, FLOOR_H, -20.0);
+            #[allow(deprecated)]
+            let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+            #[allow(deprecated)]
+            let clip_from_world = Mat4::perspective_infinite_reverse_rh(1.3, 1.3, 0.1) * view;
+            let window = |floor: usize| {
+                let (a, b) = doorway(floor);
+                let pts = screen_points(clip_from_world, &a)
+                    .into_iter()
+                    .chain(screen_points(clip_from_world, &b))
+                    .collect();
+                convex_hull(pts)
+            };
+            for (lo, hi) in [(0, 1), (1, 2)] {
+                let (a, b) = (window(lo), window(hi));
+                assert!(polygon_area(&a) > 0.0 && polygon_area(&b) > 0.0);
+                let overlap = polygon_area(&clip_polygon(&a, &b));
+                assert!(overlap < 1e-6, "eye {eye}: floors {lo}/{hi} overlap by {overlap}");
+            }
+        }
     }
 
     /// Pairs of boxes with a face in the same plane, facing the same way,
