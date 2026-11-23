@@ -20,6 +20,9 @@
 //!
 //! Small leaf directories (no subfolders, few files) become a labelled
 //! bookcase in the parent room instead of a room of their own.
+//!
+//! Home directories (`/home/<user>`) get a fireplace on the east wall,
+//! which never has the stairwell.
 
 use std::collections::HashSet;
 use std::f32::consts::FRAC_PI_2;
@@ -88,6 +91,18 @@ const DOOR_CLEARANCE: f32 = 0.35;
 /// Free space kept around the stairwell (on the ground floor), so its
 /// entrance can be reached.
 const STAIR_CLEARANCE: f32 = 1.2;
+
+/// Width of the fireplace's chimney breast along the wall.
+pub const HEARTH_W: f32 = 3.0;
+/// How far the chimney breast stands out from the wall.
+pub const HEARTH_D: f32 = 0.7;
+/// How far the hearthstone reaches into the room in front of the breast.
+pub const HEARTH_STONE: f32 = 0.6;
+/// Wall kept free of bookcases on either side of the fireplace's centre
+/// (the mantel is a little wider than the breast).
+const HEARTH_CUT: f32 = HEARTH_W / 2.0 + 0.3;
+/// Free space kept in front of the fireplace.
+const HEARTH_CLEARANCE: f32 = 1.2;
 
 /// A folder becomes a bookcase (instead of a room) if it has at most this
 /// many files, counting files in its subfolders, provided those subfolders
@@ -324,6 +339,9 @@ pub struct RoomLayout {
     /// Number of floors (1 for an ordinary room).
     pub floors: usize,
     pub doors: Vec<Door>,
+    /// z of the centre of the fireplace on the east wall (ground floor), if
+    /// the room has one.
+    pub hearth_z: Option<f32>,
     pub units: Vec<Unit>,
     pub books: Vec<Book>,
     pub shelf_dirs: usize,
@@ -544,18 +562,8 @@ impl UnitFill {
 /// Splits `[from, to]` around the given cut intervals and returns the centres
 /// of as many bookcases as fit in each free stretch (centred in the stretch).
 fn cases_along(from: f32, to: f32, cuts: &[(f32, f32)]) -> Vec<f32> {
-    let mut cuts = cuts.to_vec();
-    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut free = Vec::new();
-    let mut start = from;
-    for (c0, c1) in cuts {
-        free.push((start, c0.min(to)));
-        start = start.max(c1);
-    }
-    free.push((start, to));
-
     let mut out = Vec::new();
-    for (a, b) in free {
+    for (a, b) in free_stretches(from, to, cuts) {
         let len = b - a;
         if len < UNIT_W {
             continue;
@@ -565,6 +573,21 @@ fn cases_along(from: f32, to: f32, cuts: &[(f32, f32)]) -> Vec<f32> {
         out.extend((0..n).map(|i| first + i as f32 * UNIT_W));
     }
     out
+}
+
+/// The parts of `[from, to]` outside the given cut intervals (some may be
+/// empty or negative in length).
+fn free_stretches(from: f32, to: f32, cuts: &[(f32, f32)]) -> Vec<(f32, f32)> {
+    let mut cuts = cuts.to_vec();
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut free = Vec::new();
+    let mut start = from;
+    for (c0, c1) in cuts {
+        free.push((start, c0.min(to)));
+        start = start.max(c1);
+    }
+    free.push((start, to));
+    free
 }
 
 /// Where the doorways are, before the room depth is known.
@@ -577,6 +600,29 @@ struct DoorPlan {
     /// Whether there is a stairwell (in the west gallery), kept free of
     /// bookcases on the ground floor.
     stairs: bool,
+    /// Whether the room gets a fireplace (on the east wall).
+    hearth: bool,
+}
+
+/// Rooms that get a fireplace: home directories.
+fn has_hearth(path: &Path) -> bool {
+    path.parent() == Some(Path::new("/home"))
+}
+
+/// Centre (z) of the fireplace on the east wall, if the room has one: the
+/// middle of the longest stretch of wall between the ground-floor doorways.
+/// The east wall because the stairwell, if any, is always on the west.
+fn hearth_z(depth: f32, doors: &DoorPlan) -> Option<f32> {
+    if !doors.hearth {
+        return None;
+    }
+    let wd = UnitKind::Wall.depth();
+    let cuts: Vec<_> = doors.east_z.iter().map(|z| door_cut(*z)).collect();
+    free_stretches(-depth + wd, -wd, &cuts)
+        .into_iter()
+        .filter(|(a, b)| b - a >= 2.0 * HEARTH_CUT)
+        .max_by(|x, y| (x.1 - x.0).total_cmp(&(y.1 - y.0)))
+        .map(|(a, b)| (a + b) / 2.0)
 }
 
 fn door_cut(center: f32) -> (f32, f32) {
@@ -593,7 +639,11 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
 
     let entrance_cut: Vec<_> = doors.entrance.then(|| door_cut(0.0)).into_iter().collect();
     let north_cut: Vec<_> = doors.north.then(|| door_cut(0.0)).into_iter().collect();
-    let east_cuts: Vec<_> = doors.east_z.iter().map(|z| door_cut(*z)).collect();
+    let mut east_cuts: Vec<_> = doors.east_z.iter().map(|z| door_cut(*z)).collect();
+    let hearth = hearth_z(depth, doors);
+    if let Some(z) = hearth {
+        east_cuts.push((z - HEARTH_CUT, z + HEARTH_CUT));
+    }
     let mut west_cuts: Vec<_> = doors.west_z.iter().map(|z| door_cut(*z)).collect();
     if doors.stairs {
         // Keep the stairwell and the way to its entrances clear.
@@ -636,10 +686,19 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
                 0.0,
                 -(ENTRY_ZONE + UnitKind::Freestanding.depth() / 2.0 + row as f32 * ROW_PITCH),
             );
+            let half_d = UnitKind::Freestanding.depth() / 2.0;
+            if let Some(hz) = hearth {
+                // Leave space in front of the fireplace.
+                let near_x =
+                    pos.x + UNIT_W / 2.0 > hw - HEARTH_D - HEARTH_STONE - HEARTH_CLEARANCE;
+                let near_z = (pos.z - hz).abs() < HEARTH_CUT + half_d;
+                if near_x && near_z {
+                    continue;
+                }
+            }
             if doors.stairs {
                 // Leave an aisle along the stairwell.
                 let (z0, z1) = stairwell_z();
-                let half_d = UnitKind::Freestanding.depth() / 2.0;
                 let near_x = pos.x - UNIT_W / 2.0 < -hw + GALLERY_W + STAIR_CLEARANCE;
                 let near_z = pos.z + half_d > z0 - STAIR_CLEARANCE
                     && pos.z - half_d < z1 + STAIR_CLEARANCE;
@@ -835,6 +894,7 @@ pub fn compute(
         east_z: ground.iter().filter(|i| *i % 2 == 0).map(|i| side_z(i / 2)).collect(),
         west_z: ground.iter().filter(|i| *i % 2 == 1).map(|i| side_z(i / 2)).collect(),
         stairs: floors > 1,
+        hearth: has_hearth(path),
     };
     let side_slots = ground.len().div_ceil(2);
     let min_depth =
@@ -909,6 +969,7 @@ pub fn compute(
         has_entrance,
         floors,
         doors,
+        hearth_z: hearth_z(depth, &plan),
         units,
         books,
         shelf_dirs: shelves.len(),
@@ -1169,6 +1230,51 @@ mod tests {
                     "{dir:?}: book {:?} is not in a bookcase",
                     book.entry.name
                 );
+            }
+        }
+    }
+
+    /// A home directory's fireplace always finds room on the east wall,
+    /// clear of the doorways, with no bookcase on it or right in front of it.
+    #[test]
+    fn fireplace_keeps_clear_of_doorways_and_bookcases() {
+        assert!(has_hearth(Path::new("/home/someone")));
+        assert!(!has_hearth(Path::new("/home")) && !has_hearth(Path::new("/home/a/b")));
+        for east_doors in 0..4 {
+            for stairs in [false, true] {
+                for rows in 0..4 {
+                    let east_z: Vec<f32> = (0..east_doors).map(side_z).collect();
+                    let min_depth = (east_doors as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN).max(8.0);
+                    let depth = (ENTRY_ZONE + rows as f32 * ROW_PITCH + 1.5).max(min_depth);
+                    let width = if stairs { MAX_ROOM_W } else { MIN_ROOM_W };
+                    let plan = DoorPlan {
+                        entrance: true,
+                        north: !stairs,
+                        west_z: east_z.clone(),
+                        east_z,
+                        stairs,
+                        hearth: true,
+                    };
+                    let case = format!("{east_doors} doors, stairs {stairs}, {rows} rows");
+                    let hz = hearth_z(depth, &plan).unwrap_or_else(|| panic!("{case}: no fireplace"));
+                    let hw = width / 2.0;
+                    let (h0, h1) = (hz - HEARTH_CUT, hz + HEARTH_CUT);
+                    assert!(h0 > -depth && h1 < 0.0, "{case}: fireplace off the wall");
+                    for z in &plan.east_z {
+                        let (d0, d1) = door_cut(*z);
+                        assert!(h1 <= d0 || h0 >= d1, "{case}: fireplace in a doorway");
+                    }
+                    // The fireplace and 1 m of floor in front of it.
+                    let reach = HEARTH_D + HEARTH_STONE + 1.0;
+                    let zone = Aabb {
+                        min: Vec3::new(hw - reach, 0.0, h0),
+                        max: Vec3::new(hw, ROOM_H, h1),
+                    };
+                    for (kind, place) in bookcase_slots(width, depth, rows, &plan) {
+                        let u = Unit { kind, place, label: None };
+                        assert!(!overlaps(&unit_box(&u), &zone), "{case}: bookcase at fireplace");
+                    }
+                }
             }
         }
     }

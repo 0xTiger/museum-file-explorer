@@ -122,12 +122,35 @@ impl Plugin for WorldPlugin {
                 (detect_current, refresh_known, stream_rooms, cull_rooms)
                     .chain()
                     .in_set(WorldSystems),
-            );
+            )
+            .add_systems(Update, flicker_fires);
     }
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorldSystems;
+
+/// The light of a fireplace, flickering.
+#[derive(Component)]
+struct FireLight {
+    /// Phase offset, so neighbouring fires don't flicker in step.
+    seed: f32,
+}
+
+const FIRE_INTENSITY: f32 = 220_000.0;
+
+fn flicker_fires(time: Res<Time>, mut fires: Query<(&FireLight, &mut PointLight)>) {
+    let t = time.elapsed_secs();
+    for (fire, mut light) in &mut fires {
+        let t = t + fire.seed;
+        // A few incommensurate sines read as an irregular flicker.
+        let f = 0.8
+            + 0.1 * (t * 7.3).sin()
+            + 0.06 * (t * 13.1 + 1.7).sin()
+            + 0.04 * (t * 23.7 + 0.4).sin();
+        light.intensity = FIRE_INTENSITY * f;
+    }
+}
 
 #[derive(Resource)]
 pub struct Explorer {
@@ -425,6 +448,10 @@ struct Assets3d {
     wood: Mat,
     trim: Mat,
     lamp: Mat,
+    /// Fireplace: its masonry, the sooty inside of the firebox, and flames.
+    stone: Mat,
+    soot: Mat,
+    fire: Mat,
     /// White material for books; their colours come from vertex colours.
     book: Mat,
 }
@@ -460,12 +487,20 @@ fn setup_assets(
         wood: mat(Color::srgb(0.25, 0.15, 0.08), 0.6),
         trim: mat(Color::srgb(0.18, 0.10, 0.05), 0.6),
         lamp: Handle::default(),
+        stone: mat(Color::srgb(0.47, 0.44, 0.41), 0.9),
+        soot: mat(Color::srgb(0.05, 0.04, 0.04), 1.0),
+        fire: Handle::default(),
         book: mat(Color::WHITE, 0.85),
     };
     let assets = Assets3d {
         lamp: add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.9, 0.7),
             emissive: LinearRgba::rgb(6.0, 4.5, 2.5),
+            ..default()
+        }),
+        fire: add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.55, 0.15),
+            emissive: LinearRgba::rgb(9.0, 3.2, 0.6),
             ..default()
         }),
         ..assets
@@ -889,6 +924,8 @@ struct Builder {
     in_corridor: bool,
     solids: Vec<Aabb>,
     labels: Vec<(Vec3, String)>,
+    /// Where the fireplace's light goes, if the room has one.
+    fire: Option<Vec3>,
 }
 
 impl Builder {
@@ -1062,6 +1099,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         in_corridor: false,
         solids: Vec::new(),
         labels: Vec::new(),
+        fire: None,
     };
     let hw = l.width / 2.0;
     let d = l.depth;
@@ -1124,7 +1162,16 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         let (k, sh) = (0.03, 0.12);
         b.wall(&trim, y0, sh, false, true, -k, 0.0, -hw, hw, south);
         b.wall(&trim, y0, sh, false, true, -d, -d + k, -hw, hw, &north);
-        b.wall(&trim, y0, sh, false, false, hw - k, hw, -d + k, -k, &east);
+        if let (0, Some(hz)) = (floor, l.hearth_z) {
+            // The chimney breast stands on the skirting's stretch of wall.
+            let hh = HEARTH_W / 2.0;
+            for (from, to) in [(-d + k, hz - hh), (hz + hh, -k)] {
+                let inside: Vec<f32> = east.iter().copied().filter(|z| *z > from && *z < to).collect();
+                b.wall(&trim, y0, sh, false, false, hw - k, hw, from, to, &inside);
+            }
+        } else {
+            b.wall(&trim, y0, sh, false, false, hw - k, hw, -d + k, -k, &east);
+        }
         for &(from, to) in &west_skirting {
             let inside: Vec<f32> = west.iter().copied().filter(|z| *z > from && *z < to).collect();
             b.wall(&trim, y0, sh, false, false, -hw, -hw + k, from, to, &inside);
@@ -1133,6 +1180,11 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
 
     if has_stairs {
         build_stairwell(&mut b, assets, l, floors, top);
+    }
+    if let Some(hz) = l.hearth_z {
+        // Up to the ceiling, or to the first gallery floor above it.
+        let breast_top = if floors > 1 { FLOOR_H - SLAB_T } else { top };
+        build_fireplace(&mut b, assets, hw, hz, breast_top);
     }
     // Galleries around the open centre on the upper floors.
     // Railings along the edges of the open centre; on the west side they
@@ -1309,6 +1361,7 @@ fn spawn_room(
         corridor,
         solids,
         labels,
+        fire,
         ..
     } = b;
     let root = commands
@@ -1353,7 +1406,9 @@ fn spawn_room(
     };
     let meshes = spawn_meshes(groups, room_slot);
     let corridor = spawn_meshes(group_by_material(corridor), corridor_slot);
-    let mut spawn_lights = |at: &mut dyn Iterator<Item = Vec3>, visibility: Visibility| {
+    let mut spawn_lights = |at: &mut dyn Iterator<Item = Vec3>,
+                            fire: Option<Vec3>,
+                            visibility: Visibility| {
         commands
             .spawn((ChildOf(root), Transform::default(), visibility))
             .with_children(|p| {
@@ -1368,15 +1423,30 @@ fn spawn_room(
                         Transform::from_translation(light),
                     ));
                 }
+                // The fire is on the ground floor, so it belongs to both
+                // sets of lights (of a multi-floor room).
+                if let Some(at) = fire {
+                    p.spawn((
+                        FireLight { seed: at.z * 1.37 + place.pos.x * 0.71 },
+                        PointLight {
+                            color: Color::srgb(1.0, 0.55, 0.2),
+                            intensity: FIRE_INTENSITY,
+                            range: 9.0,
+                            ..default()
+                        },
+                        Transform::from_translation(at),
+                    ));
+                }
             })
             .id()
     };
     let low = room_height(1) - (room_height(floors) - lights.first().map_or(0.0, |p| p.y));
     let low_lights = spawn_lights(
         &mut lights.iter().filter(|_| floors > 1).map(|p| p.with_y(low)),
+        fire.filter(|_| floors > 1),
         Visibility::Hidden,
     );
-    let lights_root = spawn_lights(&mut lights.into_iter(), Visibility::default());
+    let lights_root = spawn_lights(&mut lights.into_iter(), fire, Visibility::default());
 
     commands.entity(root).with_children(|p| {
         for book in &l.books {
@@ -1488,6 +1558,55 @@ fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
         .with_inserted_indices(Indices::U32(indices))
 }
 
+/// A fireplace against the east wall (`x = hw`), centred on `hz`: a stone
+/// chimney breast up to `breast_top` with a firebox holding a fire, a
+/// mantel shelf, and a hearthstone in front.
+fn build_fireplace(b: &mut Builder, assets: &Assets3d, hw: f32, hz: f32, breast_top: f32) {
+    let (stone, soot, fire, trim) = (&assets.stone, &assets.soot, &assets.fire, &assets.trim);
+    let hh = HEARTH_W / 2.0;
+    let front = hw - HEARTH_D;
+    // Firebox opening: half width, height, and the depth of its back wall.
+    let (oh, open_h, back) = (0.8, 1.3, hw - 0.15);
+
+    // Chimney breast: jambs either side of the opening and the breast above.
+    b.block(Vec3::new(front, 0.0, hz - hh), Vec3::new(hw, open_h, hz - oh), stone, false);
+    b.block(Vec3::new(front, 0.0, hz + oh), Vec3::new(hw, open_h, hz + hh), stone, false);
+    b.block(Vec3::new(front, open_h, hz - hh), Vec3::new(hw, breast_top, hz + hh), stone, false);
+    // Inside of the firebox.
+    b.block(Vec3::new(back, 0.0, hz - oh), Vec3::new(hw, open_h, hz + oh), soot, false);
+    b.block(Vec3::new(front, 0.0, hz - oh), Vec3::new(back, 0.03, hz + oh), soot, false);
+    // The whole breast is solid: no walking into the fire.
+    b.solids.push(b.place.aabb(Vec3::new(front, 0.0, hz - hh), Vec3::new(hw, breast_top, hz + hh)));
+
+    // Hearthstone, and the mantel shelf, a little wider than the breast.
+    b.block(
+        Vec3::new(front - HEARTH_STONE, 0.0, hz - hh + 0.3),
+        Vec3::new(front, 0.05, hz + hh - 0.3),
+        stone,
+        false,
+    );
+    b.block(
+        Vec3::new(front - 0.25, 1.6, hz - hh - 0.18),
+        Vec3::new(front, 1.71, hz + hh + 0.18),
+        trim,
+        false,
+    );
+
+    // Two logs and some flames.
+    let wood = &assets.wood;
+    b.block(Vec3::new(back - 0.4, 0.03, hz - 0.55), Vec3::new(back - 0.22, 0.2, hz + 0.5), wood, false);
+    b.block(Vec3::new(back - 0.19, 0.03, hz - 0.48), Vec3::new(back - 0.03, 0.18, hz + 0.57), wood, false);
+    for (dz, h, w) in [(-0.34, 0.4, 0.15), (-0.08, 0.63, 0.2), (0.19, 0.5, 0.17), (0.41, 0.3, 0.12)] {
+        b.block(
+            Vec3::new(back - 0.33, 0.16, hz + dz - w / 2.0),
+            Vec3::new(back - 0.12, 0.16 + h, hz + dz + w / 2.0),
+            fire,
+            false,
+        );
+    }
+    b.fire = Some(Vec3::new(front - 0.4, 0.9, hz));
+}
+
 /// The enclosed stairwell in the west gallery of a multi-floor room: two
 /// lanes of switchback stairs running north-south, with openings onto the
 /// gallery at either end where a flight starts or ends.
@@ -1578,6 +1697,9 @@ mod tests {
             wood: Handle::default(),
             trim: Handle::default(),
             lamp: Handle::default(),
+            stone: Handle::default(),
+            soot: Handle::default(),
+            fire: Handle::default(),
             book: Handle::default(),
         }
     }
@@ -1719,21 +1841,50 @@ mod tests {
         out
     }
 
-    /// A multi-floor room with its stairwell, galleries and railings must
-    /// not contain coplanar overlapping faces, except on the outside of its
-    /// walls, which is never seen.
-    #[test]
-    fn multi_floor_room_has_no_z_fighting() {
-        let root = std::env::temp_dir().join(format!("fv3d-zfight-{}", std::process::id()));
+    /// A room of `n` subfolders (each a room of its own), with a fireplace
+    /// added between the first two east doorways (or mid-wall).
+    fn room_with_fireplace(n: usize) -> RoomLayout {
+        let root = std::env::temp_dir().join(format!("fv3d-zfight-{n}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for i in 0..20 {
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..n {
             std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
         }
-        let l = layout::compute(&root, false, &HashSet::new());
+        let mut l = layout::compute(&root, false, &HashSet::new());
         std::fs::remove_dir_all(&root).unwrap();
-        assert!(l.floors > 1);
+        let east: Vec<f32> = l
+            .doors
+            .iter()
+            .filter(|d| d.wall == Wall::East && d.floor == 0)
+            .map(|d| d.point.z)
+            .collect();
+        l.hearth_z = Some(match east[..] {
+            [a, b, ..] => (a + b) / 2.0,
+            _ => -l.depth / 2.0,
+        });
+        l
+    }
 
-        let (b, _) = build_room(&test_assets(), &l, Place::IDENTITY, l.floors);
+    /// A multi-floor room with its stairwell, galleries, railings and a
+    /// fireplace must not contain coplanar overlapping faces, except on the
+    /// outside of its walls, which is never seen.
+    #[test]
+    fn multi_floor_room_has_no_z_fighting() {
+        let l = room_with_fireplace(20);
+        assert!(l.floors > 1);
+        assert_no_z_fighting(&l);
+    }
+
+    #[test]
+    fn room_with_fireplace_has_no_z_fighting() {
+        let l = room_with_fireplace(0);
+        assert_eq!(l.floors, 1);
+        assert_no_z_fighting(&l);
+    }
+
+    fn assert_no_z_fighting(l: &RoomLayout) {
+        let (b, _) = build_room(&test_assets(), l, Place::IDENTITY, l.floors);
+        assert!(b.fire.is_some());
         let boxes: Vec<(Vec3, Vec3)> = b
             .meshes
             .iter()
