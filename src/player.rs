@@ -20,6 +20,9 @@ const STEP: f32 = 0.6;
 const HEAD: f32 = 1.9;
 const WALK_SPEED: f32 = 7.5;
 const SPRINT_MULT: f32 = 2.0;
+/// Longest single movement step; well under half the thinnest solid's
+/// width plus the player's diameter (a 0.1 railing: (0.1 + 0.6) / 2).
+const MAX_SUBSTEP: f32 = 0.1;
 const MOUSE_SENSITIVITY: f32 = 0.0025;
 const REACH: f32 = 6.0;
 
@@ -154,11 +157,30 @@ fn movement(
     if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
         speed *= SPRINT_MULT;
     }
-    // Clamp the timestep so a slow frame can't tunnel through a wall.
+    // Clamp the timestep so a slow frame can't move the player too far.
     let dt = time.delta_secs().min(1.0 / 30.0);
-    let feet = tf.translation.y - EYE_HEIGHT;
-    let mut pos = tf.translation + dir.normalize_or_zero() * speed * dt;
+    let delta = dir.normalize_or_zero() * speed * dt;
+    // Move in sub-steps no longer than MAX_SUBSTEP: the push-out below picks
+    // the nearest face of a box, so a single step reaching past the middle of
+    // a thin solid (a railing, a stairwell wall) would push the player out
+    // the far side.
+    let steps = (delta.length() / MAX_SUBSTEP).ceil().max(1.0);
+    let step = delta / steps;
+    let mut pos = tf.translation;
+    for _ in 0..steps as usize {
+        pos = move_step(pos + step, &solids, &ground);
+    }
+    tf.translation = pos;
+}
 
+/// Resolves one small movement step: pushes the player at `pos` (the eye)
+/// out of solids, then stands them on the ground below.
+fn move_step(
+    mut pos: Vec3,
+    solids: &Query<&Solids, With<Nearby>>,
+    ground: &Query<&Ground, With<Nearby>>,
+) -> Vec3 {
+    let feet = pos.y - EYE_HEIGHT;
     // Push the player out of anything solid at their height (two passes
     // handle corners).
     for _ in 0..2 {
@@ -195,7 +217,7 @@ fn movement(
         .filter(|h| *h <= feet + STEP)
         .reduce(f32::max);
     pos.y = ground.unwrap_or(feet) + EYE_HEIGHT;
-    tf.translation = pos;
+    pos
 }
 
 fn hotkeys(
