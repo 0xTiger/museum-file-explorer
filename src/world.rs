@@ -53,6 +53,12 @@ const SPAWNS_PER_FRAME: usize = 2;
 const LAYOUTS_PER_FRAME: usize = 2;
 /// Most rooms known at once.
 const MAX_ROOMS: usize = 64;
+/// Most of those that may be taken ahead of nearer rooms for having been
+/// seen (see `SeenRooms`), so the rooms around the player always get some.
+const MAX_SEEN_ROOMS: usize = MAX_ROOMS * 3 / 4;
+/// How long a room keeps its place after it was last seen, in seconds, so
+/// looking away for a moment doesn't unload it.
+const SEEN_KEEP: f32 = 10.0;
 /// Most doorways followed in a row when deciding what is visible (two per
 /// room: either end of its corridor).
 const MAX_PORTAL_DEPTH: usize = 16;
@@ -124,6 +130,7 @@ impl Plugin for WorldPlugin {
         bevy::asset::embedded_asset!(app, "portal_clip.wesl");
         app.add_plugins(MaterialPlugin::<RoomMaterial>::default())
             .init_resource::<VisibleRooms>()
+            .init_resource::<SeenRooms>()
             .init_resource::<PortalDebug>()
             .add_systems(Startup, setup_assets)
             .add_systems(
@@ -293,6 +300,19 @@ pub struct PortalDebug {
     pub loaded: usize,
     pub rooms: usize,
     pub corridors: usize,
+}
+
+/// When each room was last seen, or would have been had it been loaded: the
+/// camera could see into it or its corridor through doorways (by
+/// `cull_rooms`). Rooms seen within `SEEN_KEEP` are known and spawned ahead
+/// of nearer ones that weren't, so what is in view is what gets loaded.
+#[derive(Resource, Default)]
+struct SeenRooms(HashMap<PathBuf, f32>);
+
+impl SeenRooms {
+    fn recently(&self, path: &Path, now: f32) -> bool {
+        self.0.get(path).is_some_and(|t| now - t < SEEN_KEEP)
+    }
 }
 
 /// Rooms the camera can currently see into, with their windows (convex
@@ -536,11 +556,18 @@ fn detect_current(mut explorer: ResMut<Explorer>, player: Single<&Transform, Wit
     }
 }
 
-/// Finds the known rooms, nearest first: those reachable from the current
-/// room through doorways within `DESPAWN_DIST` of the player, with their
-/// placements and the doorways between them. The directory listings needed
-/// to look further are read a few per frame.
-fn refresh_known(mut explorer: ResMut<Explorer>, player: Single<&Transform, With<Player>>) {
+/// Finds the known rooms: those reachable from the current room through
+/// doorways within `DESPAWN_DIST` of the player, with their placements and
+/// the doorways between them. Recently seen rooms come first (up to
+/// `MAX_SEEN_ROOMS`), then the nearest. The directory listings needed to
+/// look further are read a few per frame.
+fn refresh_known(
+    mut explorer: ResMut<Explorer>,
+    player: Single<&Transform, With<Player>>,
+    seen: Res<SeenRooms>,
+    time: Res<Time>,
+) {
+    let now = time.elapsed_secs();
     let pos = feet(&player);
     let explorer = &mut *explorer;
     let cur = explorer.current.clone();
@@ -551,14 +578,22 @@ fn refresh_known(mut explorer: ResMut<Explorer>, player: Single<&Transform, With
     let mut dists = HashMap::new();
     let mut portals: HashMap<Cell, Vec<Portal>> = HashMap::new();
     let mut reads = LAYOUTS_PER_FRAME;
-    // Rooms found but not yet visited: (distance, room, placement).
-    let mut frontier = vec![(0.0f32, cur, cur_place)];
+    // Rooms found but not yet visited: (distance, room, placement, seen).
+    let mut frontier = vec![(0.0f32, cur, cur_place, true)];
+    let mut seen_taken = 0;
     while places.len() < MAX_ROOMS {
-        let Some(i) = (0..frontier.len()).min_by(|&a, &b| frontier[a].0.total_cmp(&frontier[b].0))
-        else {
+        // Seen rooms are reached through seen rooms, so taking them first
+        // doesn't leave any of them undiscovered.
+        let seen_first = seen_taken < MAX_SEEN_ROOMS;
+        let key = |i: usize| (!(seen_first && frontier[i].3), frontier[i].0);
+        let Some(i) = (0..frontier.len()).min_by(|&a, &b| {
+            let (a, b) = (key(a), key(b));
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
+        }) else {
             break;
         };
-        let (dist, path, place) = frontier.swap_remove(i);
+        let (dist, path, place, was_seen) = frontier.swap_remove(i);
+        seen_taken += was_seen as usize;
         places.insert(path.clone(), place);
         dists.insert(path.clone(), dist);
 
@@ -580,7 +615,8 @@ fn refresh_known(mut explorer: ResMut<Explorer>, player: Single<&Transform, With
             if !places.contains_key(child) {
                 let d = dist.max(link_child(&mut portals, &path, place, door, pos));
                 if d < DESPAWN_DIST {
-                    frontier.push((d, child.clone(), place.compose(door.child_place)));
+                    let seen = seen.recently(child, now);
+                    frontier.push((d, child.clone(), place.compose(door.child_place), seen));
                 }
             }
         }
@@ -591,7 +627,7 @@ fn refresh_known(mut explorer: ResMut<Explorer>, player: Single<&Transform, With
             let parent_place = place.compose(door.child_place.inverse());
             let d = dist.max(link_child(&mut portals, parent, parent_place, door, pos));
             if d < DESPAWN_DIST {
-                frontier.push((d, parent.to_path_buf(), parent_place));
+                frontier.push((d, parent.to_path_buf(), parent_place, seen.recently(parent, now)));
             }
         }
     }
@@ -606,8 +642,11 @@ fn stream_rooms(
     assets: Res<Assets3d>,
     mut meshes: ResMut<Assets<Mesh>>,
     labels: Query<(Entity, &WorldLabel)>,
+    seen: Res<SeenRooms>,
+    time: Res<Time>,
 ) {
     let explorer = &mut *explorer;
+    let now = time.elapsed_secs();
 
     // Despawn rooms that are no longer known, or everything after a reload.
     let despawn_all = std::mem::take(&mut explorer.despawn_all);
@@ -630,20 +669,21 @@ fn stream_rooms(
         }
     }
 
-    // Spawn known rooms close to the player, nearest first.
-    let mut candidates: Vec<(f32, &PathBuf)> = explorer
+    // Spawn known rooms close to the player: recently seen ones first, then
+    // the nearest.
+    let mut candidates: Vec<(bool, f32, &PathBuf)> = explorer
         .dists
         .iter()
         .filter(|(p, d)| {
             **d < SPAWN_DIST && !explorer.spawned.contains_key(*p) && explorer.layouts.contains_key(*p)
         })
-        .map(|(p, d)| (*d, p))
+        .map(|(p, d)| (!seen.recently(p, now), *d, p))
         .collect();
-    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let chosen: Vec<PathBuf> = candidates
         .into_iter()
         .take(SPAWNS_PER_FRAME)
-        .map(|(_, p)| p.clone())
+        .map(|(_, _, p)| p.clone())
         .collect();
 
     for path in chosen {
@@ -658,7 +698,8 @@ fn stream_rooms(
 /// Shows only the rooms the camera can see into: starting from the current
 /// room, follows each doorway that is in front of the camera, narrowing the
 /// visible part of the screen (the window) to the doorway's outline on
-/// screen, until it is empty. Each room is then drawn clipped to its window
+/// screen, until it is empty. Doorways are followed into rooms that aren't
+/// loaded too, which notes them in `SeenRooms` to be loaded first. Each room is then drawn clipped to its window
 /// (see `portal_clip.wesl`), which is also given each room's lights. Also marks
 /// the `Nearby` rooms.
 #[allow(clippy::too_many_arguments)]
@@ -667,6 +708,8 @@ fn cull_rooms(
     explorer: Res<Explorer>,
     camera: Single<(&Camera, &Transform), With<Player>>,
     mut visible: ResMut<VisibleRooms>,
+    mut seen: ResMut<SeenRooms>,
+    time: Res<Time>,
     mut visibility: Query<&mut Visibility>,
     nearby: Query<Has<Nearby>>,
     mut debug: ResMut<PortalDebug>,
@@ -698,7 +741,7 @@ fn cull_rooms(
         }
         if depth < MAX_PORTAL_DEPTH {
             for portal in explorer.portals.get(&cell).into_iter().flatten() {
-                if windows.contains_key(&portal.to) || !explorer.spawned.contains_key(portal.to.path()) {
+                if windows.contains_key(&portal.to) {
                     continue;
                 }
                 let bounds = portal.bounds();
@@ -778,8 +821,14 @@ fn cull_rooms(
     }
     if debug.on {
         debug.loaded = explorer.spawned.len();
-        debug.corridors = windows.keys().filter(|c| matches!(c, Cell::Corridor(_))).count();
-        debug.rooms = windows.len() - debug.corridors;
+        let drawn = || windows.keys().filter(|c| explorer.spawned.contains_key(c.path()));
+        debug.corridors = drawn().filter(|c| matches!(c, Cell::Corridor(_))).count();
+        debug.rooms = drawn().count() - debug.corridors;
+    }
+    let now = time.elapsed_secs();
+    seen.0.retain(|_, t| now - *t < SEEN_KEEP);
+    for cell in windows.keys() {
+        seen.0.insert(cell.path().to_path_buf(), now);
     }
     let rooms: HashMap<PathBuf, Vec<Vec2>> = windows
         .into_iter()
