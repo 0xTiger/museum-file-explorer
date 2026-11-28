@@ -1271,7 +1271,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         b.block(
             Vec3::new(-cw - t, DOOR_H, z0),
             Vec3::new(cw + t, DOOR_H + 0.1, z1),
-            &assets.ceiling,
+            &wall,
             false,
         );
         b.block(Vec3::new(cw, 0.0, z0), Vec3::new(cw + t, DOOR_H, z1), &wall, true);
@@ -1290,19 +1290,25 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         );
     }
 
-    // Door frames and signs for subfolders.
-    for dr in l.doors.iter().filter(|dr| dr.floor < floors) {
-        let side = Vec3::new(dr.outward.z, 0.0, -dr.outward.x).abs();
-        let depth_axis = dr.outward.abs();
-        let inward = -dr.outward * 0.06;
+    // Door frames, for subfolders and for the entrance back to the parent
+    // (in the south wall, whose inner face is z = 0).
+    let entrance_frame = l.has_entrance.then_some((Vec3::ZERO, Vec3::Z));
+    let subfolder_doors = l.doors.iter().filter(|dr| dr.floor < floors);
+    for (point, outward) in subfolder_doors.clone().map(|dr| (dr.point, dr.outward)).chain(entrance_frame) {
+        let side = Vec3::new(outward.z, 0.0, -outward.x).abs();
+        let depth_axis = outward.abs();
+        let inward = -outward * 0.06;
         for s in [-1.0, 1.0] {
-            let c = dr.point + side * s * (DOOR_W / 2.0 + FRAME_W / 2.0) + inward;
+            let c = point + side * s * (DOOR_W / 2.0 + FRAME_W / 2.0) + inward;
             let half = side * (FRAME_W / 2.0) + depth_axis * 0.06;
             b.block(c - half, c + half + Vec3::Y * DOOR_H, &trim, false);
         }
-        let c = dr.point + inward + Vec3::Y * (DOOR_H + 0.07);
+        let c = point + inward + Vec3::Y * (DOOR_H + 0.07);
         let half = side * (DOOR_W / 2.0 + 0.14) + depth_axis * 0.06 + Vec3::Y * 0.07;
         b.block(c - half, c + half, &trim, false);
+    }
+    // Signs for subfolders.
+    for dr in subfolder_doors {
         b.label(
             dr.point - dr.outward * 0.3 + Vec3::Y * (DOOR_H + 0.45),
             format!("{}/", dr.entry.name),
