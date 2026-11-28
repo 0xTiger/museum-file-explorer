@@ -1,5 +1,6 @@
 //! Debug view, toggled with P: outlines the doorways the visibility pass
-//! looked through this frame and shows how many rooms are loaded and drawn.
+//! looked through this frame and shows the frame rate and how many rooms are
+//! loaded and drawn.
 
 use bevy::prelude::*;
 
@@ -65,18 +66,47 @@ fn draw_doorways(mut gizmos: Gizmos, debug: Res<PortalDebug>) {
     }
 }
 
-fn update_panel(debug: Res<PortalDebug>, mut text: Single<&mut Text, With<DebugPanel>>) {
+/// Frames counted over the current sampling window, and the rate measured
+/// over the last complete one.
+#[derive(Default)]
+struct FpsCounter {
+    frames: u32,
+    elapsed: f32,
+    fps: f32,
+}
+
+/// How often the displayed frame rate is refreshed, in seconds. Averaging over
+/// a window keeps the number readable instead of flickering every frame.
+const FPS_WINDOW: f32 = 0.5;
+
+fn update_panel(
+    debug: Res<PortalDebug>,
+    time: Res<Time<Real>>,
+    mut counter: Local<FpsCounter>,
+    mut text: Single<&mut Text, With<DebugPanel>>,
+) {
+    // Counted even while the panel is hidden, so the number is right as soon
+    // as it opens.
+    counter.frames += 1;
+    counter.elapsed += time.delta_secs();
+    if counter.elapsed >= FPS_WINDOW {
+        counter.fps = counter.frames as f32 / counter.elapsed;
+        counter.frames = 0;
+        counter.elapsed = 0.0;
+    }
     if !debug.on {
         return;
     }
+    let frame_ms = if counter.fps > 0.0 { 1000.0 / counter.fps } else { 0.0 };
     let s = format!(
         "Debug (P to close)\n\
+         fps: {:.0} ({frame_ms:.1} ms)\n\
          rooms loaded: {}\n\
          rooms drawn: {}\n\
          corridors drawn: {}\n\
          yellow: doorway into a drawn room\n\
          blue: doorway into a drawn corridor",
-        debug.loaded, debug.rooms, debug.corridors
+        counter.fps, debug.loaded, debug.rooms, debug.corridors
     );
     if text.0 != s {
         text.0 = s;
