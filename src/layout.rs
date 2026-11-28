@@ -14,8 +14,9 @@
 //! Rooms with more than [`DOORS_PER_FLOOR`] subfolders get several floors:
 //! galleries run along the walls around an open centre, each floor holds at
 //! most [`DOORS_PER_FLOOR`] doorways (on the east and west walls), and a
-//! stairwell in the west gallery, between the second and third west
-//! doorways, connects the floors. Child rooms sit at the
+//! staircase along the west wall, between the second and third west
+//! doorways, connects the floors: one straight flight per floor, stacked
+//! above each other, with the gallery passing alongside. Child rooms sit at the
 //! height of their doorway's floor.
 //!
 //! Small leaf directories (no subfolders, few files) become a labelled
@@ -47,13 +48,12 @@ pub const FLOOR_H: f32 = 4.8;
 pub const DOORS_PER_FLOOR: usize = 8;
 /// Width of the walkways along the walls of the upper floors.
 pub const GALLERY_W: f32 = 3.0;
-/// Thickness of the wall between the two flights.
-pub const LANE_GAP: f32 = 0.1;
-/// Thickness of the stairwell's own walls.
-pub const STAIR_WALL_T: f32 = 0.15;
-/// Width of one flight of stairs: two flights, the wall between them and the
-/// wall facing the open centre fill the west gallery.
-pub const LANE_W: f32 = (GALLERY_W - LANE_GAP - STAIR_WALL_T) / 2.0;
+/// Width of a flight of stairs, which runs along the west wall; the rest of
+/// the gallery's width passes alongside it.
+pub const STAIR_W: f32 = 1.4;
+/// Width of the strip between the stairs and the gallery beside them, which
+/// holds the balustrades.
+pub const STAIR_RAIL_T: f32 = 0.1;
 /// Half the length of a flight of stairs, leaving the gallery in front of the
 /// neighbouring doorways free.
 pub const STAIR_HALF: f32 = (SIDE_SLOT - DOOR_W) / 2.0 - 1.2;
@@ -222,7 +222,6 @@ pub struct Door {
 /// from `from_floor` to the floor above.
 pub struct Stair {
     pub from_floor: usize,
-    pub lane: usize,
     /// z of the bottom end (`STAIR_CENTER_Z ± STAIR_HALF`); the top end is
     /// at the other one.
     pub low_z: f32,
@@ -380,76 +379,41 @@ impl RoomLayout {
     }
 
     /// Floor areas of each upper floor (xz min/max): galleries along all
-    /// four walls around the open centre, the west one interrupted by the
-    /// stairwell (but running under its end walls, where the openings are).
+    /// four walls around the open centre, an unbroken loop. The west one
+    /// narrows to pass beside the stairs.
     pub fn gallery_rects(&self) -> Vec<(Vec2, Vec2)> {
         let (hw, d, a) = (self.width / 2.0, self.depth, self.atrium_half());
         let (n, s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
         vec![
             (Vec2::new(a, -d), Vec2::new(hw, 0.0)),
             (Vec2::new(-hw, -d), Vec2::new(-a, n)),
+            (Vec2::new(self.stair_x().1, n), Vec2::new(-a, s)),
             (Vec2::new(-hw, s), Vec2::new(-a, 0.0)),
             (Vec2::new(-a, -d), Vec2::new(a, -d + GALLERY_W)),
             (Vec2::new(-a, -GALLERY_W), Vec2::new(a, 0.0)),
         ]
     }
 
-    /// The gallery floors as drawn: like `gallery_rects`, but stopping at
-    /// the stairwell's end walls instead of running under them, so no two
-    /// faces share a plane (which would flicker).
-    pub fn gallery_slab_rects(&self) -> Vec<(Vec2, Vec2)> {
-        let (n, s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
-        self.gallery_rects()
-            .into_iter()
-            .map(|(mut lo, mut hi)| {
-                if self.has_stairs() && hi.x <= -self.atrium_half() {
-                    if hi.y == n {
-                        hi.y -= STAIR_WALL_T;
-                    }
-                    if lo.y == s {
-                        lo.y += STAIR_WALL_T;
-                    }
-                }
-                (lo, hi)
-            })
-            .collect()
+    /// x range of the stairs, against the west wall.
+    pub fn stair_x(&self) -> (f32, f32) {
+        let x0 = -self.width / 2.0;
+        (x0, x0 + STAIR_W)
     }
 
-    /// x range of a stairwell lane (0 = against the west wall).
-    pub fn lane_x(&self, lane: usize) -> (f32, f32) {
-        let x0 = -self.width / 2.0 + lane as f32 * (LANE_W + LANE_GAP);
-        (x0, x0 + LANE_W)
-    }
-
-    /// Flights of stairs when built with `floors` floors. Even flights use
-    /// lane 0 and rise northwards, odd ones lane 1 and rise southwards, so
-    /// each flight starts where the previous one ends. The first one starts
-    /// at the end nearer the entrance.
+    /// Flights of stairs when built with `floors` floors, one above the
+    /// other: each starts at the end nearer the entrance and rises
+    /// northwards, so the way from the top of one to the bottom of the next
+    /// is back along the gallery beside them.
     pub fn stairs(&self, floors: usize) -> Vec<Stair> {
+        let (x0, x1) = self.stair_x();
         (0..floors.min(self.floors).saturating_sub(1))
-            .map(|s| {
-                let lane = s % 2;
-                let (x0, x1) = self.lane_x(lane);
-                let south = if lane == 0 { 1.0 } else { -1.0 };
-                Stair {
-                    from_floor: s,
-                    lane,
-                    low_z: STAIR_CENTER_Z + south * STAIR_HALF,
-                    x0,
-                    x1,
-                }
+            .map(|s| Stair {
+                from_floor: s,
+                low_z: STAIR_CENTER_Z + STAIR_HALF,
+                x0,
+                x1,
             })
             .collect()
-    }
-
-    /// Whether the stairwell wall at the south (`end` > 0) or north end of
-    /// `lane` has an opening on `floor`, where a flight starts or ends.
-    pub fn stair_opening(&self, stairs: &[Stair], end: f32, lane: usize, floor: usize) -> bool {
-        stairs.iter().any(|s| {
-            s.lane == lane
-                && ((s.from_floor == floor && s.low_end() == end.signum())
-                    || (s.from_floor + 1 == floor && s.low_end() == -end.signum()))
-        })
     }
 
     /// Everything the player can stand on, in local space, when built with
@@ -482,12 +446,9 @@ impl RoomLayout {
     }
 }
 
-/// z range of the stairwell including its end walls.
+/// z range of the stairs.
 fn stairwell_z() -> (f32, f32) {
-    (
-        STAIR_CENTER_Z - STAIR_HALF - STAIR_WALL_T,
-        STAIR_CENTER_Z + STAIR_HALF + STAIR_WALL_T,
-    )
+    (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF)
 }
 
 fn hash01(s: &str, salt: u64) -> f32 {
@@ -1319,21 +1280,18 @@ mod tests {
         }
 
         // Each flight joins its floor's gallery at the bottom and the next
-        // floor's gallery at the top, through openings in the stairwell.
-        let a = l.atrium_half();
+        // floor's gallery at the top.
         let stairs = l.stairs(l.floors);
         assert_eq!(stairs.len(), l.floors - 1);
         for s in &stairs {
             let x = (s.x0 + s.x1) / 2.0;
             let (y0, y1) = (s.from_floor as f32 * FLOOR_H, (s.from_floor + 1) as f32 * FLOOR_H);
             let (low, high) = (s.low_z, 2.0 * STAIR_CENTER_Z - s.low_z);
-            let out = s.low_end() * (STAIR_WALL_T + 0.5);
+            let out = s.low_end() * 0.5;
             assert!(has_height(Vec2::new(x, low), y0));
             assert!(has_height(Vec2::new(x, high), y1));
             assert!(has_height(Vec2::new(x, low + out), y0));
             assert!(has_height(Vec2::new(x, high - out), y1));
-            assert!(l.stair_opening(&stairs, s.low_end(), s.lane, s.from_floor));
-            assert!(l.stair_opening(&stairs, -s.low_end(), s.lane, s.from_floor + 1));
         }
 
         // The stairwell lies in the west gallery, between the second and
@@ -1353,24 +1311,27 @@ mod tests {
                 assert!(west[2] + DOOR_W / 2.0 < z0 - 0.5, "floor {floor}: stairs too near door 3");
             }
         }
-        // The stairwell fills the west gallery exactly.
-        assert!((l.lane_x(1).1 + STAIR_WALL_T + a).abs() < 1e-4);
+        // No gallery floor reaches over the stairs: halfway along a flight
+        // there is only ground and stairs, never a floor level.
+        let (x0, x1) = l.stair_x();
+        let p = Vec2::new((x0 + x1) / 2.0, STAIR_CENTER_Z + STAIR_HALF / 2.0);
+        for h in heights(p) {
+            let k = h / FLOOR_H;
+            assert!(h == 0.0 || (k - k.round()).abs() > 0.1, "floor at {h} over the stairs");
+        }
 
-        // No gallery floor reaches into the stairwell: halfway along a
-        // flight there is only ground and stairs, never a floor level.
-        for lane in 0..2 {
-            let (x0, x1) = l.lane_x(lane);
-            let p = Vec2::new((x0 + x1) / 2.0, STAIR_CENTER_Z + STAIR_HALF / 2.0);
-            for h in heights(p) {
-                let k = h / FLOOR_H;
-                assert!(h == 0.0 || (k - k.round()).abs() > 0.1, "floor at {h} in the stairwell");
-            }
+        // The gallery passes beside the stairs on every upper floor, so it
+        // can be walked all the way round.
+        let beside = Vec2::new((x1 + STAIR_RAIL_T - l.atrium_half()) / 2.0, STAIR_CENTER_Z);
+        assert!(-l.atrium_half() - (x1 + STAIR_RAIL_T) > 1.2, "gallery too narrow beside the stairs");
+        for k in 1..l.floors {
+            assert!(has_height(beside, k as f32 * FLOOR_H), "floor {k}: no gallery beside the stairs");
         }
 
         // The centre is open above the ground floor.
         let centre = Vec2::new(0.0, -l.depth / 2.0);
         assert_eq!(heights(centre), vec![0.0]);
-        assert!(a > 1.0);
+        assert!(l.atrium_half() > 1.0);
     }
 
     #[test]

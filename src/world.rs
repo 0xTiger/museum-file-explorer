@@ -986,6 +986,25 @@ impl Builder {
         self.labels.push((self.place.apply(local), text));
     }
 
+    /// A beam sloping along z, spanning `x0..x1`: its centre line runs from
+    /// `low` to `high` (each z, y), raised by `lift`, and `thick` is its
+    /// thickness measured vertically. The ends are cut square to the slope;
+    /// with `trim` the beam is shortened so they stay within its z range.
+    #[allow(clippy::too_many_arguments)]
+    fn sloped(&mut self, mat: &Mat, x0: f32, x1: f32, low: Vec2, high: Vec2, lift: f32, thick: f32, trim: bool) {
+        let d = high - low;
+        let len = d.length();
+        let across = thick * d.x.abs() / len;
+        let cut = if trim { across * d.y.abs() / d.x.abs() } else { 0.0 };
+        let mid = (low + high) / 2.0;
+        self.meshes.push((
+            Transform::from_xyz((x0 + x1) / 2.0, mid.y + lift, mid.x)
+                .with_rotation(Quat::from_rotation_x((-d.y).atan2(d.x)))
+                .with_scale(Vec3::new(x1 - x0, across, len - cut)),
+            mat.clone(),
+        ));
+    }
+
     /// A railing along x (`along_x`) or z at `fixed`, between `from` and
     /// `to`, standing on height `y`. Without `end_posts` it can butt up
     /// against another railing's end without doubling its corner post.
@@ -1173,7 +1192,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     // Stretches of the west wall that get skirting: not inside the stairwell.
     let (well_n, well_s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
     let west_skirting: Vec<(f32, f32)> = if has_stairs {
-        vec![(-d + 0.03, well_n - STAIR_WALL_T), (well_s + STAIR_WALL_T, -0.03)]
+        vec![(-d + 0.03, well_n), (well_s, -0.03)]
     } else {
         vec![(-d + 0.03, -0.03)]
     };
@@ -1224,19 +1243,12 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         build_fireplace(&mut b, assets, hw, hz, breast_top);
     }
     // Galleries around the open centre on the upper floors.
-    // Railings along the edges of the open centre; on the west side they
-    // meet the stairwell's wall.
+    // Railings along the edges of the open centre.
     let a = l.atrium_half();
     let (z_lo, z_hi) = (-d + GALLERY_W, -GALLERY_W);
-    let west_rails = if has_stairs {
-        let st = STAIR_WALL_T;
-        vec![(z_lo, well_n - st), (well_s + st, z_hi)]
-    } else {
-        vec![(z_lo, z_hi)]
-    };
     for floor in 1..floors {
         let y = floor as f32 * FLOOR_H;
-        for (lo, hi) in l.gallery_slab_rects() {
+        for (lo, hi) in l.gallery_rects() {
             b.block(
                 Vec3::new(lo.x, y - 0.15, lo.y),
                 Vec3::new(hi.x, y, hi.y),
@@ -1247,9 +1259,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         // The north and south railings stop at the side railings (0.05 is
         // half a rail's thickness) instead of overlapping them.
         b.railing(&trim, y, false, a, z_lo, z_hi, true);
-        for &(from, to) in &west_rails {
-            b.railing(&trim, y, false, -a, from, to, true);
-        }
+        b.railing(&trim, y, false, -a, z_lo, z_hi, true);
         b.railing(&trim, y, true, z_lo, -a + 0.05, a - 0.05, false);
         b.railing(&trim, y, true, z_hi, -a + 0.05, a - 0.05, false);
     }
@@ -1538,8 +1548,8 @@ fn group_by_material(
     groups
 }
 
-/// One mesh made of axis-aligned boxes, each given as a transform of the unit
-/// cube (translation and scale only) and a vertex colour.
+/// One mesh made of boxes, each given as a transform of the unit cube and a
+/// vertex colour.
 fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
     // Each face: outward normal and two in-plane axes with u x v = normal,
     // so the corners below wind counter-clockwise seen from outside.
@@ -1562,8 +1572,9 @@ fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
         for (normal, u, v) in FACES {
             let base = positions.len() as u32;
             for (a, b) in CORNERS {
-                positions.push((tf.translation + (normal + u * a + v * b) * half).to_array());
-                normals.push(normal.to_array());
+                let corner = (normal + u * a + v * b) * half;
+                positions.push((tf.translation + tf.rotation * corner).to_array());
+                normals.push((tf.rotation * normal).to_array());
                 colors.push(*color);
             }
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
@@ -1625,77 +1636,140 @@ fn build_fireplace(b: &mut Builder, assets: &Assets3d, hw: f32, hz: f32, breast_
     b.fire = Some(Vec3::new(front - 0.4, 0.9, hz));
 }
 
-/// The enclosed stairwell in the west gallery of a multi-floor room: two
-/// lanes of switchback stairs running north-south, with openings onto the
-/// gallery at either end where a flight starts or ends.
+/// The staircase along the west wall of a multi-floor room: straight
+/// flights stacked one above the other, open to the gallery passing beside
+/// them. Each flight has a stringer and a balustrade on its open side; the
+/// ground-floor flight is a solid block of joinery.
+///
+/// The strip between stairs and gallery never holds two balustrades at once:
+/// in each storey the flight's stringer divides it, with the flight's own
+/// balustrade above (up to the floor above) and the gallery's railing, in
+/// front of the drop onto the flight below, underneath.
 fn build_stairwell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, floors: usize, top: f32) {
-    let st = STAIR_WALL_T;
-    let wall = assets.wall.clone();
+    let (wood, trim) = (assets.wood.clone(), assets.trim.clone());
     let (n, s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
-    let (_, lane0_end) = l.lane_x(0);
-    let (_, lane1_end) = l.lane_x(1);
+    let (x0, x1) = l.stair_x();
+    let mid = x1 + STAIR_RAIL_T / 2.0;
+    let top_floor = (floors - 1) as f32 * FLOOR_H;
 
-    // Wall between the lanes, and the wall closing the stairwell off from
-    // the open centre.
-    b.block(
-        Vec3::new(lane0_end, 0.0, n - st),
-        Vec3::new(lane0_end + LANE_GAP, top, s + st),
-        &wall,
-        true,
-    );
-    b.block(
-        Vec3::new(lane1_end, 0.0, n - st),
-        Vec3::new(lane1_end + st, top, s + st),
-        &wall,
-        true,
-    );
+    // Nothing can be walked through between the stairs and the gallery
+    // beside them, at any height, nor into the back of the first flight.
+    b.solids.push(b.place.aabb(Vec3::new(x1, 0.0, n), Vec3::new(x1 + STAIR_RAIL_T, top, s)));
+    b.solids.push(b.place.aabb(Vec3::new(x0, 0.0, n), Vec3::new(x1, FLOOR_H - 1.0, n + 0.15)));
 
-    // End walls, one piece per lane and floor, open where stairs begin/end.
-    let stairs = l.stairs(floors);
-    for end in [-1.0f32, 1.0] {
-        let (z0, z1) = if end > 0.0 { (s, s + st) } else { (n - st, n) };
-        for lane in 0..2 {
-            let (x0, x1) = l.lane_x(lane);
-            let open = |floor: usize| l.stair_opening(&stairs, end, lane, floor);
-            for floor in 0..floors {
-                let y0 = floor as f32 * FLOOR_H;
-                let mut y1 = if floor + 1 == floors { top } else { y0 + FLOOR_H };
-                // Under an opening on the floor above, the gallery floor
-                // runs through instead of the wall's top showing.
-                if floor + 1 < floors && open(floor + 1) {
-                    y1 -= SLAB_T;
-                    b.block(Vec3::new(x0, y1, z0), Vec3::new(x1, y1 + SLAB_T, z1), &assets.floor, false);
-                }
-                if open(floor) {
-                    b.block(Vec3::new(x0, y0 + DOOR_H, z0), Vec3::new(x1, y1, z1), &wall, false);
-                } else {
-                    b.block(Vec3::new(x0, y0, z0), Vec3::new(x1, y1, z1), &wall, true);
-                }
-            }
-        }
-    }
+    // Sloping parts follow the line through the steps' inner corners,
+    // which rises by FLOOR_H along the flight; heights below are relative
+    // to it or to the flight's lower floor.
+    const STRINGER: f32 = 0.45;
+    let rail = FLOOR_H / ((FLOOR_H / 0.2).round()) + RAIL_H - 0.04;
+    let z_at = |f: f32| s + (n - s) * f;
 
-    // The steps. Walking uses a smooth ramp through them (see
-    // `RoomLayout::surfaces_local`).
     let steps = (FLOOR_H / 0.2).round() as usize;
     let run = 2.0 * STAIR_HALF / steps as f32;
-    for stair in &stairs {
-        let rise_dir = -stair.low_end();
+    let riser = FLOOR_H / steps as f32;
+    for stair in &l.stairs(floors) {
+        let base = stair.from_floor as f32 * FLOOR_H;
+        // The steps. Walking uses a smooth ramp through them (see
+        // `RoomLayout::surfaces_local`).
         for i in 0..steps {
-            let base = stair.from_floor as f32 * FLOOR_H;
-            let y = base + FLOOR_H * (i + 1) as f32 / steps as f32;
-            let za = stair.low_z + rise_dir * run * i as f32;
-            let zb = za + rise_dir * run;
-            b.block(
-                // The lowest steps rest on the floor rather than sinking
-                // into it.
-                Vec3::new(stair.x0, (y - 0.3).max(base), za.min(zb)),
-                Vec3::new(stair.x1, y, za.max(zb)),
-                &assets.wood,
-                false,
-            );
+            let y = base + riser * (i + 1) as f32;
+            let za = s - run * (i + 1) as f32;
+            // The first flight is solid down to the floor; the others are
+            // open underneath, and their lowest steps rest on the gallery
+            // floor rather than sinking into it.
+            let bottom = if stair.from_floor == 0 { base } else { (y - 0.3).max(base) };
+            b.block(Vec3::new(x0, bottom, za), Vec3::new(x1, y, za + run), &wood, false);
         }
+        let point = |f: f32| Vec2::new(z_at(f), base + FLOOR_H * f);
+        // Where along the flight a sloping part (`sloped`'s `lift` and
+        // `thick`, with `trim`) has to start so that its foot stays within
+        // the thickness of the floor the flight stands on, rather than
+        // hanging down below it.
+        let foot = |lift: f32, thick: f32| {
+            let slope_len = (2.0 * STAIR_HALF).hypot(FLOOR_H);
+            // The square-cut end's lower corner lies this far up the flight.
+            let inset = thick * FLOOR_H / (slope_len * slope_len);
+            ((thick / 2.0 - lift - (SLAB_T - 0.02)) / FLOOR_H - inset).max(0.0)
+        };
+        if stair.from_floor > 0 {
+            // A soffit hiding the steps' undersides.
+            b.sloped(&wood, x0, x1, point(foot(-0.2, 0.3)), point(1.0), -0.2, 0.3, true);
+        }
+        // The stringer laps over the ends of the steps a little, so its
+        // face is not in the plane of the gallery floor's edge.
+        let stringer_foot = foot(-STRINGER / 2.0, STRINGER);
+        b.sloped(
+            &trim,
+            x1 - 0.01,
+            x1 + STAIR_RAIL_T - 0.01,
+            point(stringer_foot),
+            point(1.0),
+            -STRINGER / 2.0,
+            STRINGER,
+            true,
+        );
+
+        // The flight's balustrade: a newel at the foot, a handrail that
+        // runs up until it meets the underside of the floor above, and a
+        // baluster on every step, cut off by that floor too.
+        let ceiling = base + FLOOR_H - SLAB_T;
+        b.block(
+            Vec3::new(x1, base, s - STAIR_RAIL_T),
+            Vec3::new(x1 + STAIR_RAIL_T, base + rail + 0.14, s),
+            &trim,
+            false,
+        );
+        let rail_end = 1.0 - (rail + SLAB_T) / FLOOR_H;
+        b.sloped(&trim, mid - 0.04, mid + 0.04, point(0.0), point(rail_end), rail, 0.08, false);
+        for i in 0..steps {
+            let p = point((i as f32 + 0.5) / steps as f32);
+            let y1 = (p.y + rail).min(ceiling);
+            if y1 - p.y > 0.1 {
+                b.block(
+                    Vec3::new(mid - 0.02, p.y - 0.03, p.x - 0.02),
+                    Vec3::new(mid + 0.02, y1, p.x + 0.02),
+                    &trim,
+                    false,
+                );
+            }
+        }
+
+        // The gallery's railing on this flight's lower floor, in front of
+        // the drop onto the flight below: it fills the space under the
+        // stringer, its balusters cut off by it, and gets a top rail from
+        // where the stringer has risen above rail height.
+        if stair.from_floor == 0 {
+            continue;
+        }
+        let under = |f: f32| FLOOR_H * f - STRINGER;
+        let count = (2.0 * STAIR_HALF / 0.9).ceil() as usize;
+        for i in 0..=count {
+            let f = i as f32 / count as f32;
+            let h = (under(f) + 0.03).min(RAIL_H - 0.07);
+            if h > 0.1 {
+                let z = z_at(f).clamp(n + 0.03, s - 0.03);
+                b.block(
+                    Vec3::new(mid - 0.03, base, z - 0.03),
+                    Vec3::new(mid + 0.03, base + h, z + 0.03),
+                    &trim,
+                    false,
+                );
+            }
+        }
+        // It starts just inside the stringer.
+        let from = z_at((RAIL_H - 0.07 + STRINGER) / FLOOR_H);
+        b.block(
+            Vec3::new(mid - 0.04, base + RAIL_H - 0.07, n),
+            Vec3::new(mid + 0.04, base + RAIL_H, from),
+            &trim,
+            false,
+        );
     }
+
+    // On the top floor nothing covers the last flight: railings along it
+    // and across its low end.
+    b.railing(&trim, top_floor, false, mid, n, s - 0.05, true);
+    b.railing(&trim, top_floor, true, s - 0.05, x0, mid - 0.05, false);
 }
 
 /// Pose just inside a room's entrance, facing into the room.
@@ -1907,6 +1981,9 @@ mod tests {
             .meshes
             .iter()
             .chain(&b.corridor)
+            // Sloping beams (of the staircase) are never coplanar with
+            // the axis-aligned boxes.
+            .filter(|(tf, _)| tf.rotation == Quat::IDENTITY)
             .map(|(tf, _)| (tf.translation - tf.scale / 2.0, tf.translation + tf.scale / 2.0))
             .collect();
         let (hw, t) = (l.width / 2.0, WALL_T);
