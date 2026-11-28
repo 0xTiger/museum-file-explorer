@@ -22,8 +22,13 @@
 //! of a multi-floor room are stacked above each other, so a tall child
 //! reaches into the ones above it. Apart from the drawing, the parts of a
 //! room that reach into a sibling (its "stacked" floors) only count while
-//! the room is current or an ancestor of it: its ceiling lights move down to
-//! its ground floor, and the player can't enter it through them.
+//! the room is current or an ancestor of it: the player can't enter it
+//! through them.
+//!
+//! The lamps and fires are not light entities: `portal_clip.wesl` lights
+//! each room's geometry by that room's own lamps, so light doesn't pass
+//! through walls into other rooms, and costs the same however many rooms
+//! are in view.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -41,8 +46,8 @@ use crate::fsread::FsEntry;
 use crate::layout::{self, *};
 use crate::player::{EYE_HEIGHT, Player};
 
-const SPAWN_DIST: f32 = 28.0;
-const DESPAWN_DIST: f32 = 40.0;
+const SPAWN_DIST: f32 = 56.0;
+const DESPAWN_DIST: f32 = 80.0;
 const SPAWNS_PER_FRAME: usize = 2;
 /// Directory listings read per frame while exploring the known rooms.
 const LAYOUTS_PER_FRAME: usize = 2;
@@ -62,11 +67,15 @@ const SLAB_T: f32 = 0.15;
 /// Most edges of a window outline passed to the shader; longer outlines
 /// lose their shortest edges, which only makes the window larger.
 const MAX_EDGES: usize = 11;
-/// `vec4`s per window in the shader's buffer: a header and the edges. Must
-/// match `SLOT_STRIDE` in `portal_clip.wesl`.
-const SLOT_STRIDE: usize = MAX_EDGES + 1;
-/// Windows in the shader's buffer: two per spawned room (room and corridor),
-/// with room to spare, and slot 0, which is never clipped.
+/// `vec4`s per cell for its lights in the shader's buffer, after its window:
+/// two rows of lamps (first lamp and count, step to the next) and a fire
+/// (position and phase, whether there is one).
+const LIGHT_ROWS: usize = 6;
+/// `vec4`s per cell in the shader's buffer: its window (a header and the
+/// edges) and its lights. Must match `portal_clip.wesl`.
+const SLOT_STRIDE: usize = MAX_EDGES + 1 + LIGHT_ROWS;
+/// Cells in the shader's buffer: two per spawned room (room and corridor),
+/// with room to spare, and slot 0, which is never clipped or lit.
 const SLOTS: usize = 4 * MAX_ROOMS + 1;
 /// The whole screen in NDC, counter-clockwise.
 const SCREEN: [Vec2; 4] = [
@@ -77,14 +86,14 @@ const SCREEN: [Vec2; 4] = [
 ];
 
 /// Room geometry's material: a `StandardMaterial` drawn only inside its
-/// cell's window.
+/// cell's window, and lit by its cell's lamps.
 type RoomMaterial = ExtendedMaterial<StandardMaterial, PortalClip>;
 type Mat = Handle<RoomMaterial>;
 /// Boxes grouped by material, each with a vertex colour.
 type Groups = Vec<(Mat, Vec<(Transform, [f32; 4])>)>;
 
-/// The window outlines of all cells (see `portal_clip.wesl`), shared by all
-/// room materials.
+/// The window outlines and lights of all cells (see `portal_clip.wesl`),
+/// shared by all room materials.
 #[derive(Asset, AsBindGroup, Reflect, Debug, Clone)]
 struct PortalClip {
     #[storage(100, read_only)]
@@ -122,35 +131,12 @@ impl Plugin for WorldPlugin {
                 (detect_current, refresh_known, stream_rooms, cull_rooms)
                     .chain()
                     .in_set(WorldSystems),
-            )
-            .add_systems(Update, flicker_fires);
+            );
     }
 }
 
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct WorldSystems;
-
-/// The light of a fireplace, flickering.
-#[derive(Component)]
-struct FireLight {
-    /// Phase offset, so neighbouring fires don't flicker in step.
-    seed: f32,
-}
-
-const FIRE_INTENSITY: f32 = 220_000.0;
-
-fn flicker_fires(time: Res<Time>, mut fires: Query<(&FireLight, &mut PointLight)>) {
-    let t = time.elapsed_secs();
-    for (fire, mut light) in &mut fires {
-        let t = t + fire.seed;
-        // A few incommensurate sines read as an irregular flicker.
-        let f = 0.8
-            + 0.1 * (t * 7.3).sin()
-            + 0.06 * (t * 13.1 + 1.7).sin()
-            + 0.04 * (t * 23.7 + 0.4).sin();
-        light.intensity = FIRE_INTENSITY * f;
-    }
-}
 
 #[derive(Resource)]
 pub struct Explorer {
@@ -180,11 +166,12 @@ struct Spawned {
     meshes: Entity,
     /// Parent of the entrance corridor's meshes, likewise.
     corridor: Entity,
-    /// Parent of the room's lights, under its ceiling.
-    lights: Entity,
-    /// Parent of the same lights under its ground floor's ceiling height,
-    /// used instead when its upper floors are stacked (see the module docs).
-    low_lights: Entity,
+    /// The room's row of ceiling lamps in world space, as in the shader's
+    /// buffer: the first lamp and their number, and the step to the next.
+    lamps: [[f32; 4]; 2],
+    /// The room's fire, likewise: its position and flicker phase, and
+    /// whether there is one.
+    fire: [[f32; 4]; 2],
     /// Window slots of the room's and corridor's meshes (`MeshTag`).
     room_slot: u32,
     corridor_slot: u32,
@@ -672,8 +659,8 @@ fn stream_rooms(
 /// room, follows each doorway that is in front of the camera, narrowing the
 /// visible part of the screen (the window) to the doorway's outline on
 /// screen, until it is empty. Each room is then drawn clipped to its window
-/// (see `portal_clip.wesl`). Also marks the `Nearby` rooms, whose lights stay
-/// on regardless of view, so lighting doesn't change as you turn.
+/// (see `portal_clip.wesl`), which is also given each room's lights. Also marks
+/// the `Nearby` rooms.
 #[allow(clippy::too_many_arguments)]
 fn cull_rooms(
     mut commands: Commands,
@@ -740,16 +727,27 @@ fn cull_rooms(
         windows.insert(cell, window);
     }
 
-    // The windows for the shader. The cell the camera is in isn't clipped.
+    // The windows and lights for the shader. The cell the camera is in
+    // isn't clipped.
     let mut data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
-    let mut write = |slot: u32, cell: Cell| {
-        if let Some(window) = windows.get(&cell).filter(|_| slot != 0 && cell != start) {
-            write_window(&mut data[slot as usize * SLOT_STRIDE..][..SLOT_STRIDE], window);
+    let mut write = |slot: u32, cell: Cell, lights: [[f32; 4]; LIGHT_ROWS]| {
+        if slot == 0 {
+            return;
+        }
+        let (window, dst) = data[slot as usize * SLOT_STRIDE..][..SLOT_STRIDE].split_at_mut(MAX_EDGES + 1);
+        dst.copy_from_slice(&lights);
+        if let Some(w) = windows.get(&cell).filter(|_| cell != start) {
+            write_window(window, w);
         }
     };
+    const NONE: [[f32; 4]; 2] = [[0.0; 4]; 2];
     for (path, s) in &explorer.spawned {
-        write(s.room_slot, Cell::Room(path.clone()));
-        write(s.corridor_slot, Cell::Corridor(path.clone()));
+        let [l0, l1] = s.lamps;
+        let [f0, f1] = s.fire;
+        write(s.room_slot, Cell::Room(path.clone()), [l0, l1, NONE[0], NONE[1], f0, f1]);
+        // A corridor is lit from both ends: by its room and by the parent.
+        let [p0, p1] = path.parent().and_then(|p| explorer.spawned.get(p)).map_or(NONE, |p| p.lamps);
+        write(s.corridor_slot, Cell::Corridor(path.clone()), [l0, l1, p0, p1, NONE[0], NONE[1]]);
     }
     if data != clip.data
         && let Some(mut buffer) = buffers.get_mut(&clip.buffer)
@@ -768,17 +766,6 @@ fn cull_rooms(
             v.set_if_neq(show(windows.contains_key(&Cell::Corridor(path.clone()))));
         }
         let near = is_nearby(cur, path);
-        // Lights under the ceiling of stacked floors would light the
-        // sibling above instead.
-        let stacked = explorer
-            .cached_layout(path)
-            .is_some_and(|l| explorer.free_floors(path, l) < l.floors);
-        if let Ok(mut v) = visibility.get_mut(s.lights) {
-            v.set_if_neq(show(near && !stacked));
-        }
-        if let Ok(mut v) = visibility.get_mut(s.low_lights) {
-            v.set_if_neq(show(near && stacked));
-        }
         match nearby.get(s.root) {
             Ok(false) if near => {
                 commands.entity(s.root).insert(Nearby);
@@ -810,6 +797,7 @@ fn cull_rooms(
 /// number of edges, then each edge as a normalised line equation, positive
 /// inside. Keeps the longest edges if there are too many.
 fn write_window(slot: &mut [[f32; 4]], window: &[Vec2]) {
+    debug_assert_eq!(slot.len(), MAX_EDGES + 1);
     let mut edges: Vec<(f32, [f32; 4])> = (0..window.len())
         .filter_map(|i| {
             let (a, b) = (window[i], window[(i + 1) % window.len()]);
@@ -1406,47 +1394,22 @@ fn spawn_room(
     };
     let meshes = spawn_meshes(groups, room_slot);
     let corridor = spawn_meshes(group_by_material(corridor), corridor_slot);
-    let mut spawn_lights = |at: &mut dyn Iterator<Item = Vec3>,
-                            fire: Option<Vec3>,
-                            visibility: Visibility| {
-        commands
-            .spawn((ChildOf(root), Transform::default(), visibility))
-            .with_children(|p| {
-                for light in at {
-                    p.spawn((
-                        PointLight {
-                            color: Color::srgb(1.0, 0.85, 0.65),
-                            intensity: 700_000.0,
-                            range: 16.0,
-                            ..default()
-                        },
-                        Transform::from_translation(light),
-                    ));
-                }
-                // The fire is on the ground floor, so it belongs to both
-                // sets of lights (of a multi-floor room).
-                if let Some(at) = fire {
-                    p.spawn((
-                        FireLight { seed: at.z * 1.37 + place.pos.x * 0.71 },
-                        PointLight {
-                            color: Color::srgb(1.0, 0.55, 0.2),
-                            intensity: FIRE_INTENSITY,
-                            range: 9.0,
-                            ..default()
-                        },
-                        Transform::from_translation(at),
-                    ));
-                }
-            })
-            .id()
+    let row = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
+    let lamps = match lights[..] {
+        [] => [[0.0; 4]; 2],
+        [first, ..] => {
+            let step = lights.get(1).map_or(Vec3::ZERO, |next| *next - first);
+            [
+                row(place.apply(first), lights.len() as f32),
+                row(Place::rotate(place.quarter, step), 0.0),
+            ]
+        }
     };
-    let low = room_height(1) - (room_height(floors) - lights.first().map_or(0.0, |p| p.y));
-    let low_lights = spawn_lights(
-        &mut lights.iter().filter(|_| floors > 1).map(|p| p.with_y(low)),
-        fire.filter(|_| floors > 1),
-        Visibility::Hidden,
-    );
-    let lights_root = spawn_lights(&mut lights.into_iter(), fire, Visibility::default());
+    let fire = fire.map_or([[0.0; 4]; 2], |at| {
+        // A phase, so neighbouring fires don't flicker in step.
+        let phase = at.z * 1.37 + place.pos.x * 0.71;
+        [row(place.apply(at), phase), [1.0, 0.0, 0.0, 0.0]]
+    });
 
     commands.entity(root).with_children(|p| {
         for book in &l.books {
@@ -1499,8 +1462,8 @@ fn spawn_room(
         root,
         meshes,
         corridor,
-        lights: lights_root,
-        low_lights,
+        lamps,
+        fire,
         room_slot,
         corridor_slot,
     }
@@ -1745,7 +1708,7 @@ mod tests {
         assert_eq!(tri.len(), 3);
         assert!(polygon_area(&tri) > 0.0);
 
-        let mut slot = [[0.0; 4]; SLOT_STRIDE];
+        let mut slot = [[0.0; 4]; MAX_EDGES + 1];
         write_window(&mut slot, &tri);
         assert_eq!(slot[0][0], 3.0);
         let inside = |p: Vec2| slot[1..4].iter().all(|e| e[0] * p.x + e[1] * p.y + e[2] >= 0.0);

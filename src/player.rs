@@ -87,14 +87,6 @@ fn spawn_player(mut commands: Commands) {
             ..default()
         }),
         Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
-        DistanceFog {
-            color: Color::srgb(0.02, 0.02, 0.03),
-            falloff: FogFalloff::Linear {
-                start: 18.0,
-                end: 38.0,
-            },
-            ..default()
-        },
     ));
 }
 
