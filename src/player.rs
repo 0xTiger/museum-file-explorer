@@ -313,6 +313,12 @@ fn interact(
         Some((entry.path.clone(), "loading image...".into()))
     } else if entry.kind == EntryKind::File {
         Some((entry.path.clone(), fsread::preview(&entry.path)))
+    } else if entry.broken_link {
+        Some((entry.path.clone(), fsread::broken_link_preview(&entry.path)))
+    } else if fsread::device(&entry.path).is_some() {
+        // Filled in, and kept changing, by `noise::stream_devices`;
+        // `/dev/null` has nothing to show and stays empty.
+        Some((entry.path.clone(), String::new()))
     } else {
         Some((
             entry.path.clone(),

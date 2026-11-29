@@ -11,6 +11,7 @@ mod fsread;
 mod hud;
 mod imageview;
 mod layout;
+mod noise;
 mod player;
 mod world;
 
@@ -43,6 +44,7 @@ fn main() {
             player::PlayerPlugin,
             hud::HudPlugin,
             imageview::ImageViewPlugin,
+            noise::NoisePlugin,
             debug::DebugPlugin,
         ))
         .run();

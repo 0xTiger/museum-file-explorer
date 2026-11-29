@@ -42,7 +42,7 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 
-use crate::fsread::FsEntry;
+use crate::fsread::{self, Device, EntryKind, FsEntry};
 use crate::layout::{self, *};
 use crate::player::{EYE_HEIGHT, Player};
 
@@ -135,8 +135,10 @@ impl Plugin for WorldPlugin {
             .add_systems(Startup, setup_assets)
             .add_systems(
                 Update,
-                (detect_current, refresh_known, stream_rooms, cull_rooms)
-                    .chain()
+                (
+                    (detect_current, refresh_known, stream_rooms, cull_rooms).chain(),
+                    cycle_random_hues,
+                )
                     .in_set(WorldSystems),
             );
     }
@@ -461,6 +463,33 @@ struct Assets3d {
     fire: Mat,
     /// White material for books; their colours come from vertex colours.
     book: Mat,
+    /// Books of `/dev/random` and `/dev/urandom`, whose colours keep
+    /// changing (see `cycle_random_hues`).
+    random: [Mat; 2],
+}
+
+/// Degrees of hue the random devices' books turn through per second.
+const RANDOM_HUE_SPEED: f32 = 90.0;
+
+fn random_book_color(which: usize, secs: f32) -> Color {
+    // The two devices are half a turn apart.
+    let hue = (secs * RANDOM_HUE_SPEED + which as f32 * 180.0).rem_euclid(360.0);
+    Color::hsl(hue, 0.95, 0.55)
+}
+
+fn cycle_random_hues(
+    time: Res<Time>,
+    assets: Res<Assets3d>,
+    mut materials: ResMut<Assets<RoomMaterial>>,
+) {
+    for (i, handle) in assets.random.iter().enumerate() {
+        if let Some(mut m) = materials.get_mut(handle) {
+            let color = random_book_color(i, time.elapsed_secs());
+            m.base.base_color = color;
+            // A faint glow, so they stand out on a dim shelf.
+            m.base.emissive = color.to_linear() * 0.6;
+        }
+    }
 }
 
 fn setup_assets(
@@ -498,6 +527,7 @@ fn setup_assets(
         soot: mat(Color::srgb(0.05, 0.04, 0.04), 1.0),
         fire: Handle::default(),
         book: mat(Color::WHITE, 0.85),
+        random: [0, 1].map(|i| mat(random_book_color(i, 0.0), 0.5)),
     };
     let assets = Assets3d {
         lamp: add(StandardMaterial {
@@ -1431,16 +1461,42 @@ fn spawn_room(
     // one vertex-coloured mesh: a handful of render entities per room
     // instead of thousands.
     let mut groups = group_by_material(meshes);
-    if !l.books.is_empty() {
-        let books = l
-            .books
-            .iter()
-            .map(|book| {
-                let color = book_color(book_color_key(&book.entry)).to_linear().to_f32_array();
-                (Transform::from_translation(book.center).with_scale(book.size), color)
-            })
-            .collect();
+    let mut books = Vec::new();
+    let mut random: [Vec<_>; 2] = default();
+    for book in &l.books {
+        let tf = Transform::from_translation(book.center).with_scale(book.size);
+        // The random devices' books are meshes of their own, coloured by
+        // their material, which changes hue over time.
+        let entry = &book.entry;
+        let device = (entry.kind == EntryKind::Other && !entry.broken_link)
+            .then(|| fsread::device(&entry.path))
+            .flatten();
+        let color = match device {
+            Some(Device::Random) => {
+                random[0].push((tf, [1.0; 4]));
+                continue;
+            }
+            Some(Device::Urandom) => {
+                random[1].push((tf, [1.0; 4]));
+                continue;
+            }
+            // The void, a blank page, and a warning red for "no space left".
+            Some(Device::Null) => Color::srgb(0.004, 0.004, 0.004),
+            Some(Device::Zero) => Color::WHITE,
+            Some(Device::Full) => Color::srgb(0.45, 0.02, 0.02),
+            // A dead grey for links that lead nowhere.
+            None if entry.broken_link => Color::srgb(0.16, 0.16, 0.17),
+            None => book_color(book_color_key(entry)),
+        };
+        books.push((tf, color.to_linear().to_f32_array()));
+    }
+    if !books.is_empty() {
         groups.push((assets.book.clone(), books));
+    }
+    for (mat, boxes) in assets.random.iter().zip(random) {
+        if !boxes.is_empty() {
+            groups.push((mat.clone(), boxes));
+        }
     }
 
     let mut spawn_meshes = |groups: Groups, slot: u32| {
@@ -1793,6 +1849,7 @@ mod tests {
             soot: Handle::default(),
             fire: Handle::default(),
             book: Handle::default(),
+            random: default(),
         }
     }
 

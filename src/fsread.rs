@@ -27,6 +27,8 @@ pub struct FsEntry {
     pub path: PathBuf,
     pub kind: EntryKind,
     pub is_symlink: bool,
+    /// A symlink whose target can't be reached (missing, or a loop).
+    pub broken_link: bool,
     /// File size in bytes (0 for directories).
     pub size: u64,
     /// Number of visible children for directories, `None` if unknown/unreadable.
@@ -73,7 +75,9 @@ fn read_entry(path: PathBuf, name: String) -> FsEntry {
     let link_meta = fs::symlink_metadata(&path).ok();
     let is_symlink = link_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
     // Follow symlinks for the target's type and size; fall back to the link itself.
-    let meta = fs::metadata(&path).ok().or(link_meta);
+    let target_meta = fs::metadata(&path).ok();
+    let broken_link = is_symlink && target_meta.is_none();
+    let meta = target_meta.or(link_meta);
 
     let kind = match &meta {
         Some(m) if m.is_dir() => EntryKind::Dir,
@@ -85,6 +89,7 @@ fn read_entry(path: PathBuf, name: String) -> FsEntry {
         name,
         kind,
         is_symlink,
+        broken_link,
         size: meta.as_ref().filter(|m| m.is_file()).map_or(0, |m| m.len()),
         child_count: None,
         modified: meta.as_ref().and_then(|m| m.modified().ok()),
@@ -146,6 +151,61 @@ pub fn preview(path: &Path) -> String {
             out
         }
     }
+}
+
+/// The kernel's memory devices that get a preview of their own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Device {
+    Null,
+    Zero,
+    Full,
+    Random,
+    Urandom,
+}
+
+/// Which of those devices a path is (following symlinks), if any.
+pub fn device(path: &Path) -> Option<Device> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let meta = fs::metadata(path).ok()?;
+    if !meta.file_type().is_char_device() {
+        return None;
+    }
+    // Character devices with major 1; the low byte is the minor.
+    match meta.rdev() {
+        0x103 => Some(Device::Null),
+        0x105 => Some(Device::Zero),
+        0x107 => Some(Device::Full),
+        0x108 => Some(Device::Random),
+        0x109 => Some(Device::Urandom),
+        _ => None,
+    }
+}
+
+/// Files in `/proc` whose preview is kept up to date while it is open.
+const LIVE_PROC: &[&str] = &["uptime", "loadavg", "meminfo", "stat", "interrupts"];
+
+/// Whether a file's preview should be re-read while it is open.
+pub fn is_live(path: &Path) -> bool {
+    path.parent() == Some(Path::new("/proc"))
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| LIVE_PROC.contains(&n))
+}
+
+/// Where a symlink points, as written in the link.
+pub fn link_target(path: &Path) -> Option<String> {
+    fs::read_link(path).ok().map(|t| t.to_string_lossy().into_owned())
+}
+
+/// Describes a symlink whose target can't be reached.
+pub fn broken_link_preview(path: &Path) -> String {
+    let target = link_target(path).unwrap_or_else(|| "<unknown>".into());
+    let why = match fs::metadata(path) {
+        Err(e) => e.to_string(),
+        Ok(_) => "the target exists again".into(),
+    };
+    format!("<broken symbolic link>\n\npoints to: {target}\n{why}")
 }
 
 /// Image files larger than this are not previewed.

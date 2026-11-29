@@ -47,7 +47,7 @@ struct PreviewPanel;
 #[derive(Component)]
 struct PreviewTitle;
 #[derive(Component)]
-struct PreviewBody;
+pub struct PreviewBody;
 #[derive(Component)]
 struct PreviewImage;
 #[derive(Component)]
@@ -380,6 +380,14 @@ fn update_target_text(
             fsread::human_size(e.size),
             fsread::human_age(e.modified)
         ),
+        _ if e.broken_link => format!(
+            "{}\nbroken link -> {}\n[E] read",
+            e.name,
+            fsread::link_target(&e.path).unwrap_or_else(|| "?".into())
+        ),
+        _ if fsread::device(&e.path).is_some() => {
+            format!("{}{link}\nspecial file\n[E] read", e.name)
+        }
         _ => format!("{}{link}\nspecial file", e.name),
     };
     if text.0 != s {
