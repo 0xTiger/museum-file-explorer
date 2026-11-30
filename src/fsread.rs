@@ -224,6 +224,21 @@ pub fn is_image(name: &str) -> bool {
     )
 }
 
+/// Audio files larger than this are not played.
+pub const MAX_AUDIO_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Whether a file name has an audio extension we can play.
+pub fn is_audio(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp3" | "wav" | "flac" | "ogg" | "oga" | "m4a" | "aac" | "mp4"
+    )
+}
+
 /// Reads a whole file (opened read-only), refusing files larger than `max`.
 pub fn read_limited(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut buf = Vec::new();

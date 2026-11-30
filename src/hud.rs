@@ -3,6 +3,7 @@
 
 use bevy::prelude::*;
 
+use crate::audioview::{self, AudioPreview};
 use crate::fsread::{self, EntryKind};
 use crate::imageview::ImagePreview;
 use crate::player::{LookTarget, Player, Preview};
@@ -25,6 +26,7 @@ impl Plugin for HudPlugin {
                 update_target_text,
                 update_preview,
                 update_preview_image,
+                update_preview_wave,
                 scroll_preview,
                 toggle_help,
             )
@@ -51,6 +53,10 @@ pub struct PreviewBody;
 #[derive(Component)]
 struct PreviewImage;
 #[derive(Component)]
+struct PreviewWave;
+#[derive(Component)]
+struct PreviewPlayhead;
+#[derive(Component)]
 struct PreviewScroll;
 #[derive(Component)]
 struct HelpPanel;
@@ -66,6 +72,8 @@ const CONTROLS: &[&str] = &[
     "E / Click: read book",
     "Q: close book",
     "PgUp / PgDn: scroll book",
+    "Space: pause / resume audio",
+    "[ / ]: seek audio 5 s back / forward",
     "J: toggle hidden files",
     "R: reload",
     "Home: go to $HOME",
@@ -242,6 +250,31 @@ fn setup_hud(mut commands: Commands) {
                     flex_shrink: 0.0,
                     ..default()
                 },
+            ));
+            // The waveform of an audio file, with a line where playback is.
+            p.spawn((
+                PreviewWave,
+                ImageNode::default(),
+                Node {
+                    display: Display::None,
+                    width: Val::Px(audioview::WAVE_DISPLAY.x),
+                    height: Val::Px(audioview::WAVE_DISPLAY.y),
+                    flex_shrink: 0.0,
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(1.0, 1.0, 1.0, 0.05)),
+            ))
+            .with_child((
+                PreviewPlayhead,
+                Node {
+                    position_type: PositionType::Absolute,
+                    top: Val::Px(0.0),
+                    left: Val::Px(0.0),
+                    width: Val::Px(2.0),
+                    height: Val::Percent(100.0),
+                    ..default()
+                },
+                BackgroundColor(Color::srgb(1.0, 0.85, 0.4)),
             ));
             p.spawn((
                 PreviewScroll,
@@ -465,6 +498,27 @@ fn update_preview_image(
             node_image.image = Handle::default();
             node.display = Display::None;
         }
+    }
+}
+
+fn update_preview_wave(
+    view: Res<AudioPreview>,
+    wave: Single<(&mut ImageNode, &mut Node), (With<PreviewWave>, Without<PreviewPlayhead>)>,
+    mut playhead: Single<&mut Node, (With<PreviewPlayhead>, Without<PreviewWave>)>,
+) {
+    // The playhead moves every frame; the rest only when the file changes.
+    let left = Val::Px((view.progress * (audioview::WAVE_DISPLAY.x - 2.0)).round());
+    if playhead.left != left {
+        playhead.left = left;
+    }
+    let (mut node_image, mut node) = wave.into_inner();
+    let (handle, display) = match &view.wave {
+        Some(handle) => (handle.clone(), Display::Flex),
+        None => (Handle::default(), Display::None),
+    };
+    if node.display != display || node_image.image != handle {
+        node_image.image = handle;
+        node.display = display;
     }
 }
 

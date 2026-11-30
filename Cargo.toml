@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Bevy's default features minus audio and Wayland (Wayland needs libwayland-dev;
-# X11 also works on Wayland desktops through XWayland).
+# Bevy's default features minus Wayland (Wayland needs libwayland-dev;
+# X11 also works on Wayland desktops through XWayland). Audio needs libasound2-dev.
 # To enable native Wayland: install libwayland-dev + libxkbcommon-dev and add "wayland".
 bevy = { version = "0.20.1", default-features = false, features = [
     "default_app",
@@ -19,7 +19,12 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "ui_bevy_render",
     "scene",
     "tonemapping_luts",
+    "audio-all-formats",
 ] }
+
+# Audio decoding for the waveform of audio previews. Same version Bevy plays
+# them with, which also turns on the formats.
+rodio = { version = "0.22", default-features = false }
 
 # Image decoding for book previews. Same version Bevy already depends on.
 image = { version = "0.25", default-features = false, features = [

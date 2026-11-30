@@ -1,11 +1,13 @@
 //! Walk through your filesystem as a 3D world.
 //!
 //! This program is strictly read-only: it lists directories, reads metadata
-//! and reads the first few KiB of files for previews. It never writes,
+//! and reads the first few KiB of files for previews (all of an image or
+//! audio file, to show or play it). It never writes,
 //! creates, moves or deletes anything.
 //!
 //! Usage: file-viewer-3d [DIRECTORY]
 
+mod audioview;
 mod debug;
 mod fsread;
 mod hud;
@@ -43,6 +45,7 @@ fn main() {
             world::WorldPlugin,
             player::PlayerPlugin,
             hud::HudPlugin,
+            audioview::AudioViewPlugin,
             imageview::ImageViewPlugin,
             noise::NoisePlugin,
             debug::DebugPlugin,
