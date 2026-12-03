@@ -44,6 +44,7 @@ use bevy::shader::ShaderRef;
 
 use crate::fsread::{self, Device, EntryKind, FsEntry};
 use crate::layout::{self, *};
+use crate::pcb;
 use crate::player::{EYE_HEIGHT, Player};
 
 const SPAWN_DIST: f32 = 56.0;
@@ -463,6 +464,9 @@ struct Assets3d {
     fire: Mat,
     /// White material for books; their colours come from vertex colours.
     book: Mat,
+    /// Books of executable files: their usual vertex colour, with darker
+    /// circuit-board traces over it (see `pcb.rs`).
+    circuit: Mat,
     /// Books of `/dev/random` and `/dev/urandom`, whose colours keep
     /// changing (see `cycle_random_hues`).
     random: [Mat; 2],
@@ -496,6 +500,7 @@ fn setup_assets(
     mut commands: Commands,
     mut materials: ResMut<Assets<RoomMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
     let buffer = buffers.add(ShaderBuffer::from(data.clone()));
@@ -527,9 +532,17 @@ fn setup_assets(
         soot: mat(Color::srgb(0.05, 0.04, 0.04), 1.0),
         fire: Handle::default(),
         book: mat(Color::WHITE, 0.85),
+        circuit: Handle::default(),
         random: [0, 1].map(|i| mat(random_book_color(i, 0.0), 0.5)),
     };
     let assets = Assets3d {
+        circuit: add(StandardMaterial {
+            base_color_texture: Some(images.add(pcb::texture())),
+            perceptual_roughness: 0.85,
+            // Mesh UVs are in metres.
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(1.0 / pcb::TILE_METRES)),
+            ..default()
+        }),
         lamp: add(StandardMaterial {
             base_color: Color::srgb(1.0, 0.9, 0.7),
             emissive: LinearRgba::rgb(6.0, 4.5, 2.5),
@@ -1463,6 +1476,7 @@ fn spawn_room(
     let mut groups = group_by_material(meshes);
     let mut books = Vec::new();
     let mut random: [Vec<_>; 2] = default();
+    let mut circuits = Vec::new();
     for book in &l.books {
         let tf = Transform::from_translation(book.center).with_scale(book.size);
         // The random devices' books are meshes of their own, coloured by
@@ -1488,10 +1502,18 @@ fn spawn_room(
             None if entry.broken_link => Color::srgb(0.16, 0.16, 0.17),
             None => book_color(book_color_key(entry)),
         };
+        // Executables keep their colour, with circuit traces over it.
+        if entry.executable {
+            circuits.push((tf, color.to_linear().to_f32_array()));
+            continue;
+        }
         books.push((tf, color.to_linear().to_f32_array()));
     }
     if !books.is_empty() {
         groups.push((assets.book.clone(), books));
+    }
+    if !circuits.is_empty() {
+        groups.push((assets.circuit.clone(), circuits));
     }
     for (mat, boxes) in assets.random.iter().zip(random) {
         if !boxes.is_empty() {
@@ -1605,7 +1627,9 @@ fn group_by_material(
 }
 
 /// One mesh made of boxes, each given as a transform of the unit cube and a
-/// vertex colour.
+/// vertex colour. UVs are in metres along each face, offset per box by its
+/// position, so a texture repeats at a fixed size and neighbouring boxes
+/// don't show the same part of it.
 fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
     // Each face: outward normal and two in-plane axes with u x v = normal,
     // so the corners below wind counter-clockwise seen from outside.
@@ -1622,16 +1646,21 @@ fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
     let mut positions = Vec::with_capacity(n);
     let mut normals = Vec::with_capacity(n);
     let mut colors = Vec::with_capacity(n);
+    let mut uvs = Vec::with_capacity(n);
     let mut indices = Vec::with_capacity(boxes.len() * 36);
     for (tf, color) in boxes {
         let half = tf.scale / 2.0;
+        let t = tf.translation;
+        let offset = Vec2::new((t.x * 3.7 + t.z * 5.3).fract(), (t.y * 2.9 + t.z * 1.3).fract());
         for (normal, u, v) in FACES {
             let base = positions.len() as u32;
+            let size = Vec2::new(u.abs().dot(tf.scale), v.abs().dot(tf.scale));
             for (a, b) in CORNERS {
                 let corner = (normal + u * a + v * b) * half;
                 positions.push((tf.translation + tf.rotation * corner).to_array());
                 normals.push((tf.rotation * normal).to_array());
                 colors.push(*color);
+                uvs.push((offset + Vec2::new(a + 1.0, 1.0 - b) / 2.0 * size).to_array());
             }
             indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
@@ -1640,6 +1669,7 @@ fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
         .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
         .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
         .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
         .with_inserted_indices(Indices::U32(indices))
 }
 
@@ -1849,6 +1879,7 @@ mod tests {
             soot: Handle::default(),
             fire: Handle::default(),
             book: Handle::default(),
+            circuit: Handle::default(),
             random: default(),
         }
     }

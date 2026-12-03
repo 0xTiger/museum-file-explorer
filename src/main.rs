@@ -14,6 +14,7 @@ mod hud;
 mod imageview;
 mod layout;
 mod noise;
+mod pcb;
 mod player;
 mod world;
 

@@ -35,6 +35,8 @@ pub struct FsEntry {
     pub child_count: Option<usize>,
     pub modified: Option<SystemTime>,
     pub readonly: bool,
+    /// A regular file with an execute bit set (always false off Unix).
+    pub executable: bool,
 }
 
 /// Lists a directory. Directories come first, then files, both sorted
@@ -94,8 +96,20 @@ fn read_entry(path: PathBuf, name: String) -> FsEntry {
         child_count: None,
         modified: meta.as_ref().and_then(|m| m.modified().ok()),
         readonly: meta.as_ref().is_some_and(|m| m.permissions().readonly()),
+        executable: meta.as_ref().is_some_and(is_executable),
         path,
     }
+}
+
+#[cfg(unix)]
+fn is_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.is_file() && meta.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_: &fs::Metadata) -> bool {
+    false
 }
 
 /// Reads the beginning of a file (read-only) and renders it as text, or as a

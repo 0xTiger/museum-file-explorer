@@ -405,7 +405,12 @@ fn update_target_text(
 
     let e = &item.entry;
     let link = if e.is_symlink { " (symlink)" } else { "" };
-    let ro = if e.readonly { "  read-only" } else { "" };
+    let ro = match (e.readonly, e.executable) {
+        (true, true) => "  read-only  executable",
+        (true, false) => "  read-only",
+        (false, true) => "  executable",
+        (false, false) => "",
+    };
     let s = match (item.kind, e.kind) {
         (_, EntryKind::File) => format!(
             "{}{link}\n{} - modified {}{ro}\n[E] read",
