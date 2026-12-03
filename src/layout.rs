@@ -108,7 +108,7 @@ const HEARTH_CLEARANCE: f32 = 1.2;
 /// many files, counting files in its subfolders, provided those subfolders
 /// contain no further folders.
 const SHELF_DIR_MAX_FILES: usize = 300;
-const MAX_BOOKS: usize = 900;
+const MAX_BOOKS: usize = 1800;
 const MAX_CHILD_ROOMS: usize = 150;
 
 /// A rigid placement restricted to quarter-turn rotations about +Y, so world
