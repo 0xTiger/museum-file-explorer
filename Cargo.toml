@@ -2,6 +2,7 @@
 name = "file-viewer-3d"
 version = "0.1.0"
 edition = "2024"
+description = "Walk through your filesystem as a 3D library: folders are rooms, files are books"
 
 [dependencies]
 # Linux: native Wayland and X11 both built in; winit picks Wayland when
@@ -43,7 +44,13 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-# For `cargo deb`: libwayland-client is loaded at runtime on Wayland desktops
-# only (see winit above), so it is recommended rather than required.
+# For `cargo deb`. `$auto` covers what the binary links to (libc, ALSA); the
+# X11 and Vulkan libraries are loaded at runtime, so they are listed by hand.
+# libwayland-client is only loaded on Wayland desktops (see winit above), and
+# a Vulkan driver (Mesa's or NVIDIA's) is what actually draws, so both are
+# recommended rather than required.
 [package.metadata.deb]
-recommends = "libwayland-client0"
+maintainer = "0xTiger"
+section = "utils"
+depends = "$auto, libvulkan1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0"
+recommends = "libwayland-client0, mesa-vulkan-drivers | vulkan-icd"

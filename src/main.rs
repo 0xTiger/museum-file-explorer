@@ -7,6 +7,10 @@
 //!
 //! Usage: file-viewer-3d [DIRECTORY]
 
+// On Windows, release builds start without a console window next to the game
+// window (which also means no log output); debug builds keep it for logs.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod audioview;
 mod debug;
 mod fsread;

@@ -1,0 +1,142 @@
+# Builds file-viewer-3d for Linux (x86_64 and ARM64, tarball + .deb), Windows
+# and macOS (universal binary).
+#
+# - Pushing a tag like `v0.2.0` builds everything and publishes a GitHub
+#   Release with the files attached.
+# - "Run workflow" on the Actions tab (workflow_dispatch) builds everything
+#   and keeps the files as workflow artifacts only, without a release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Strip symbols from the shipped binaries without changing local release
+  # builds.
+  CARGO_PROFILE_RELEASE_STRIP: symbols
+  BIN: file-viewer-3d
+
+jobs:
+  linux:
+    name: Linux ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 22.04 rather than the latest image: the binary needs the glibc it
+          # was built against or newer, and 22.04's (2.35) covers Debian 12,
+          # Ubuntu 22.04+, Fedora 36+ and so on.
+          - { arch: x86_64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { arch: aarch64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deb
+
+      # ALSA is linked at build time. Wayland, X11 and Vulkan are loaded at
+      # runtime, so their -dev packages are not needed.
+      - name: Install build dependencies
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        run: |
+          mkdir dist
+          tar -czf dist/$BIN-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release $BIN
+          cargo deb --no-build --target ${{ matrix.target }} --output dist/
+          cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: dist/*
+
+  windows:
+    name: Windows x86_64
+    runs-on: windows-latest
+    env:
+      TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --release --locked --target $env:TARGET
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          $zip = "dist/$env:BIN-$env:TARGET.zip"
+          Compress-Archive -Path "target/$env:TARGET/release/$env:BIN.exe" -DestinationPath $zip
+          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $(Split-Path $zip -Leaf)" | Out-File -Encoding ascii "$zip.sha256"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/*
+
+  macos:
+    name: macOS universal
+    # Apple Silicon runner; the Intel half is cross-compiled, which works on
+    # macOS because the SDK covers both architectures.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: |
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+
+      # One binary that runs on both Apple Silicon and Intel Macs. It is not
+      # signed or notarized, so Gatekeeper blocks it when it is downloaded
+      # through a browser until the user approves it (or removes the
+      # quarantine flag with `xattr -d com.apple.quarantine file-viewer-3d`).
+      - name: Package
+        run: |
+          mkdir -p dist universal
+          lipo -create -output universal/$BIN \
+            target/aarch64-apple-darwin/release/$BIN \
+            target/x86_64-apple-darwin/release/$BIN
+          tar -czf dist/$BIN-universal-apple-darwin.tar.gz -C universal $BIN
+          cd dist && for f in *; do shasum -a 256 "$f" > "$f.sha256"; done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/*
+
+  release:
+    name: Publish release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true
