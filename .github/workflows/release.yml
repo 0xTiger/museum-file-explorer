@@ -20,8 +20,28 @@ env:
   BIN: museum-file-explorer
 
 jobs:
+  # Fails a tag push whose tag is not the version in Cargo.toml, before
+  # anything is built: the .deb takes its version from Cargo.toml, the
+  # tarballs and the Homebrew formula from the tag. The check is on the step
+  # rather than the job, so manual runs (no tag) don't skip the builds that
+  # need this job.
+  version:
+    name: Check tag matches Cargo.toml
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compare
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag is $GITHUB_REF_NAME but Cargo.toml says $version"
+            exit 1
+          fi
+
   linux:
     name: Linux ${{ matrix.arch }}
+    needs: version
     strategy:
       fail-fast: false
       matrix:
@@ -64,6 +84,7 @@ jobs:
 
   windows:
     name: Windows x86_64
+    needs: version
     runs-on: windows-latest
     env:
       TARGET: x86_64-pc-windows-msvc
@@ -91,6 +112,7 @@ jobs:
 
   macos:
     name: macOS universal
+    needs: version
     # Apple Silicon runner; the Intel half is cross-compiled, which works on
     # macOS because the SDK covers both architectures.
     runs-on: macos-latest
