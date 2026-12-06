@@ -4,7 +4,7 @@
 # Usage: homebrew-formula.sh VERSION SHA_MACOS SHA_LINUX_X86_64 SHA_LINUX_AARCH64
 #
 # VERSION is without the leading "v" (0.2.0). The checksums are the SHA-256s
-# of the release tarballs, as in the .sha256 files next to them.
+# of the release tarballs, as GitHub shows them next to each release asset.
 set -euo pipefail
 
 if [ $# -ne 4 ]; then

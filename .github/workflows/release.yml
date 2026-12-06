@@ -75,7 +75,6 @@ jobs:
           mkdir dist
           tar -czf dist/$BIN-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release $BIN
           cargo deb --no-build --target ${{ matrix.target }} --output dist/
-          cd dist && for f in *; do sha256sum "$f" > "$f.sha256"; done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -102,8 +101,6 @@ jobs:
           New-Item -ItemType Directory dist | Out-Null
           $zip = "dist/$env:BIN-$env:TARGET.zip"
           Compress-Archive -Path "target/$env:TARGET/release/$env:BIN.exe" -DestinationPath $zip
-          $hash = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
-          "$hash  $(Split-Path $zip -Leaf)" | Out-File -Encoding ascii "$zip.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -139,7 +136,6 @@ jobs:
             target/aarch64-apple-darwin/release/$BIN \
             target/x86_64-apple-darwin/release/$BIN
           tar -czf dist/$BIN-universal-apple-darwin.tar.gz -C universal $BIN
-          cd dist && for f in *; do shasum -a 256 "$f" > "$f.sha256"; done
 
       - uses: actions/upload-artifact@v4
         with:
@@ -181,17 +177,25 @@ jobs:
           token: ${{ secrets.HOMEBREW_REPO_GITHUB_TOKEN }}
           path: tap
 
+      # The checksums are the digests GitHub computes for each release asset.
+      # The grep fails the step if a tarball is missing or has no digest,
+      # rather than writing a formula with an empty checksum.
       - name: Write formula
         env:
           TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
-          sha() { curl -fsSL "$base/$BIN-$1.tar.gz.sha256" | cut -d' ' -f1; }
+          sha() {
+            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq ".assets[] | select(.name == \"$BIN-$1.tar.gz\") | .digest | ltrimstr(\"sha256:\")" \
+              | grep -Ex '[0-9a-f]{64}'
+          }
+          macos=$(sha universal-apple-darwin)
+          linux_x86_64=$(sha x86_64-unknown-linux-gnu)
+          linux_aarch64=$(sha aarch64-unknown-linux-gnu)
           mkdir -p tap/Formula
           main/.github/scripts/homebrew-formula.sh "${TAG#v}" \
-            "$(sha universal-apple-darwin)" \
-            "$(sha x86_64-unknown-linux-gnu)" \
-            "$(sha aarch64-unknown-linux-gnu)" \
+            "$macos" "$linux_x86_64" "$linux_aarch64" \
             > tap/Formula/$BIN.rb
           cat tap/Formula/$BIN.rb
 
