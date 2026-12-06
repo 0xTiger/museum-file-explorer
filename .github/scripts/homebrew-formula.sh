@@ -34,17 +34,17 @@ class MuseumFileExplorer < Formula
 
   on_macos do
     # Universal binary: Apple Silicon and Intel.
-    url "$base/museum-file-explorer-universal-apple-darwin.tar.gz"
+    url "$base/museum-file-explorer-macos.tar.gz"
     sha256 "$sha_macos"
   end
 
   on_linux do
     on_intel do
-      url "$base/museum-file-explorer-x86_64-unknown-linux-gnu.tar.gz"
+      url "$base/museum-file-explorer-linux-x86_64.tar.gz"
       sha256 "$sha_linux_x86_64"
     end
     on_arm do
-      url "$base/museum-file-explorer-aarch64-unknown-linux-gnu.tar.gz"
+      url "$base/museum-file-explorer-linux-arm64.tar.gz"
       sha256 "$sha_linux_aarch64"
     end
   end

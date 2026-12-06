@@ -14,15 +14,15 @@ brew install 0xTiger/tap/museum-file-explorer
 
 **Debian/Ubuntu**
 
-Download the `.deb` from the [latest release](https://github.com/0xTiger/museum-file-explorer/releases/latest), then:
+Download the `.deb` for [x86_64](https://github.com/0xTiger/museum-file-explorer/releases/latest/download/museum-file-explorer-linux-x86_64.deb) or [ARM64](https://github.com/0xTiger/museum-file-explorer/releases/latest/download/museum-file-explorer-linux-arm64.deb), then:
 
 ```sh
-sudo apt install ./museum-file-explorer_*.deb
+sudo apt install ./museum-file-explorer-linux-*.deb
 ```
 
 **Windows**
 
-Download `museum-file-explorer-x86_64-pc-windows-msvc.zip` from the [latest release](https://github.com/0xTiger/museum-file-explorer/releases/latest), extract it and run `museum-file-explorer.exe`.
+Download [museum-file-explorer-windows.zip](https://github.com/0xTiger/museum-file-explorer/releases/latest/download/museum-file-explorer-windows.zip), extract it and run `museum-file-explorer.exe`.
 
 **MacOS/Linux - From tarball**
 

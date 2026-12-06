@@ -1,6 +1,11 @@
 # Builds museum-file-explorer for Linux (x86_64 and ARM64, tarball + .deb), Windows
 # and macOS (universal binary).
 #
+# The release files are named for the people downloading them
+# (museum-file-explorer-linux-x86_64.tar.gz, -windows.zip, -macos.tar.gz)
+# rather than by Rust target triple, and carry no version, so
+# releases/latest/download/<name> is a stable link to each one.
+#
 # - Pushing a tag like `v0.2.0` builds everything and publishes a GitHub
 #   Release with the files attached.
 # - "Run workflow" on the Actions tab (workflow_dispatch) builds everything
@@ -21,8 +26,8 @@ env:
 
 jobs:
   # Fails a tag push whose tag is not the version in Cargo.toml, before
-  # anything is built: the .deb takes its version from Cargo.toml, the
-  # tarballs and the Homebrew formula from the tag. The check is on the step
+  # anything is built: the .deb's package version comes from Cargo.toml, the
+  # Homebrew formula's from the tag. The check is on the step
   # rather than the job, so manual runs (no tag) don't skip the builds that
   # need this job.
   version:
@@ -50,7 +55,7 @@ jobs:
           # was built against or newer, and 22.04's (2.35) covers Debian 12,
           # Ubuntu 22.04+, Fedora 36+ and so on.
           - { arch: x86_64, runner: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
-          - { arch: aarch64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { arch: arm64, runner: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -73,8 +78,8 @@ jobs:
       - name: Package
         run: |
           mkdir dist
-          tar -czf dist/$BIN-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release $BIN
-          cargo deb --no-build --target ${{ matrix.target }} --output dist/
+          tar -czf dist/$BIN-linux-${{ matrix.arch }}.tar.gz -C target/${{ matrix.target }}/release $BIN
+          cargo deb --no-build --target ${{ matrix.target }} --output dist/$BIN-linux-${{ matrix.arch }}.deb
 
       - uses: actions/upload-artifact@v4
         with:
@@ -99,7 +104,7 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          $zip = "dist/$env:BIN-$env:TARGET.zip"
+          $zip = "dist/$env:BIN-windows.zip"
           Compress-Archive -Path "target/$env:TARGET/release/$env:BIN.exe" -DestinationPath $zip
 
       - uses: actions/upload-artifact@v4
@@ -135,7 +140,7 @@ jobs:
           lipo -create -output universal/$BIN \
             target/aarch64-apple-darwin/release/$BIN \
             target/x86_64-apple-darwin/release/$BIN
-          tar -czf dist/$BIN-universal-apple-darwin.tar.gz -C universal $BIN
+          tar -czf dist/$BIN-macos.tar.gz -C universal $BIN
 
       - uses: actions/upload-artifact@v4
         with:
@@ -190,9 +195,9 @@ jobs:
               --jq ".assets[] | select(.name == \"$BIN-$1.tar.gz\") | .digest | ltrimstr(\"sha256:\")" \
               | grep -Ex '[0-9a-f]{64}'
           }
-          macos=$(sha universal-apple-darwin)
-          linux_x86_64=$(sha x86_64-unknown-linux-gnu)
-          linux_aarch64=$(sha aarch64-unknown-linux-gnu)
+          macos=$(sha macos)
+          linux_x86_64=$(sha linux-x86_64)
+          linux_aarch64=$(sha linux-arm64)
           mkdir -p tap/Formula
           main/.github/scripts/homebrew-formula.sh "${TAG#v}" \
             "$macos" "$linux_x86_64" "$linux_aarch64" \
