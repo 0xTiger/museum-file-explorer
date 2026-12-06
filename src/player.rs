@@ -247,9 +247,8 @@ fn hotkeys(
     }
 
     if keys.just_pressed(KeyCode::Home)
-        && let Some(home) = std::env::var_os("HOME")
+        && let Some(home) = std::env::home_dir()
     {
-        let home = PathBuf::from(home);
         explorer.restart(home.canonicalize().unwrap_or(home));
         let (pos, yaw) = entrance_pose(Place::IDENTITY);
         p.set_pose(tf, pos, yaw);

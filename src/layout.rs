@@ -567,7 +567,26 @@ struct DoorPlan {
 
 /// Rooms that get a fireplace: home directories.
 fn has_hearth(path: &Path) -> bool {
-    path.parent() == Some(Path::new("/home"))
+    path.parent().is_some_and(is_users_dir)
+}
+
+/// The folder that holds the users' home directories: `/home` on Linux and
+/// other Unixes, `/Users` on macOS.
+#[cfg(not(windows))]
+fn is_users_dir(dir: &Path) -> bool {
+    dir == Path::new(if cfg!(target_os = "macos") { "/Users" } else { "/home" })
+}
+
+/// The folder that holds the users' home directories: `\Users` at the root of
+/// any drive, `C:\Users` or (as `canonicalize` gives it) `\\?\C:\Users`.
+#[cfg(windows)]
+fn is_users_dir(dir: &Path) -> bool {
+    use std::path::Component;
+    let mut c = dir.components();
+    matches!(c.next(), Some(Component::Prefix(_)))
+        && c.next() == Some(Component::RootDir)
+        && matches!(c.next(), Some(Component::Normal(n)) if n.eq_ignore_ascii_case("Users"))
+        && c.next().is_none()
 }
 
 /// Centre (z) of the fireplace on the east wall, if the room has one: the
@@ -1199,8 +1218,16 @@ mod tests {
     /// clear of the doorways, with no bookcase on it or right in front of it.
     #[test]
     fn fireplace_keeps_clear_of_doorways_and_bookcases() {
-        assert!(has_hearth(Path::new("/home/someone")));
-        assert!(!has_hearth(Path::new("/home")) && !has_hearth(Path::new("/home/a/b")));
+        let users = if cfg!(windows) {
+            r"C:\Users"
+        } else if cfg!(target_os = "macos") {
+            "/Users"
+        } else {
+            "/home"
+        };
+        let users = Path::new(users);
+        assert!(has_hearth(&users.join("someone")));
+        assert!(!has_hearth(users) && !has_hearth(&users.join("a").join("b")));
         for east_doors in 0..4 {
             for stairs in [false, true] {
                 for rows in 0..4 {

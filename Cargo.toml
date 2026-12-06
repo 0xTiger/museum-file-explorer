@@ -4,9 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Bevy's default features minus Wayland (Wayland needs libwayland-dev;
-# X11 also works on Wayland desktops through XWayland). Audio needs libasound2-dev.
-# To enable native Wayland: install libwayland-dev + libxkbcommon-dev and add "wayland".
+# Linux: native Wayland and X11 both built in; winit picks Wayland when
+# WAYLAND_DISPLAY is set, X11 otherwise. Audio needs libasound2-dev to build.
 bevy = { version = "0.20.1", default-features = false, features = [
     "default_app",
     "std",
@@ -14,6 +13,7 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "default_font",
     "multi_threaded",
     "x11",
+    "wayland",
     "3d_bevy_render",
     "ui_api",
     "ui_bevy_render",
@@ -21,6 +21,12 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "tonemapping_luts",
     "audio-all-formats",
 ] }
+
+# Not used directly: turns on winit's `wayland-dlopen` for Bevy's copy (Cargo
+# unifies features), so libwayland-client is loaded at runtime only on Wayland
+# instead of being linked in, and X11-only systems don't need it. Keep the
+# version in step with the winit in Cargo.lock.
+winit = { version = "0.30.13", default-features = false, features = ["wayland-dlopen"] }
 
 # Audio decoding for the waveform of audio previews. Same version Bevy plays
 # them with, which also turns on the formats.
@@ -36,3 +42,8 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# For `cargo deb`: libwayland-client is loaded at runtime on Wayland desktops
+# only (see winit above), so it is recommended rather than required.
+[package.metadata.deb]
+recommends = "libwayland-client0"

@@ -1333,13 +1333,15 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         let parent = l
             .path
             .parent()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/".into());
-        let parent = parent.trim_end_matches('/');
+            // A filesystem root has no name of its own: show it whole
+            // (`/`, or `C:\` on Windows).
+            .map(|p| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let parent = parent.trim_end_matches(std::path::is_separator);
+        let sep = std::path::MAIN_SEPARATOR;
         b.label(
             Vec3::new(0.0, DOOR_H + 0.4, -0.3),
-            format!("back to {parent}/"),
+            format!("back to {parent}{sep}"),
         );
     }
 

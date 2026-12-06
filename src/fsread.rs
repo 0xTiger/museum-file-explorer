@@ -169,6 +169,7 @@ pub fn preview(path: &Path) -> String {
 
 /// The kernel's memory devices that get a preview of their own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub enum Device {
     Null,
     Zero,
@@ -178,6 +179,7 @@ pub enum Device {
 }
 
 /// Which of those devices a path is (following symlinks), if any.
+#[cfg(unix)]
 pub fn device(path: &Path) -> Option<Device> {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     let meta = fs::metadata(path).ok()?;
@@ -193,6 +195,12 @@ pub fn device(path: &Path) -> Option<Device> {
         0x109 => Some(Device::Urandom),
         _ => None,
     }
+}
+
+/// Without Unix character devices there is nothing to recognise.
+#[cfg(not(unix))]
+pub fn device(_: &Path) -> Option<Device> {
+    None
 }
 
 /// Files in `/proc` whose preview is kept up to date while it is open.
