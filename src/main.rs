@@ -5,7 +5,7 @@
 //! audio file, to show or play it). It never writes,
 //! creates, moves or deletes anything.
 //!
-//! Usage: file-viewer-3d [DIRECTORY]
+//! Usage: museum-file-explorer [DIRECTORY]
 
 // On Windows, release builds start without a console window next to the game
 // window (which also means no log output); debug builds keep it for logs.
@@ -40,7 +40,7 @@ fn main() {
     App::new()
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "File Viewer 3D".into(),
+                title: "Museum File Explorer".into(),
                 ..default()
             }),
             ..default()

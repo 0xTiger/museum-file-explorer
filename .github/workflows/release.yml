@@ -1,4 +1,4 @@
-# Builds file-viewer-3d for Linux (x86_64 and ARM64, tarball + .deb), Windows
+# Builds museum-file-explorer for Linux (x86_64 and ARM64, tarball + .deb), Windows
 # and macOS (universal binary).
 #
 # - Pushing a tag like `v0.2.0` builds everything and publishes a GitHub
@@ -17,7 +17,7 @@ env:
   # Strip symbols from the shipped binaries without changing local release
   # builds.
   CARGO_PROFILE_RELEASE_STRIP: symbols
-  BIN: file-viewer-3d
+  BIN: museum-file-explorer
 
 jobs:
   linux:
@@ -109,7 +109,7 @@ jobs:
       # One binary that runs on both Apple Silicon and Intel Macs. It is not
       # signed or notarized, so Gatekeeper blocks it when it is downloaded
       # through a browser until the user approves it (or removes the
-      # quarantine flag with `xattr -d com.apple.quarantine file-viewer-3d`).
+      # quarantine flag with `xattr -d com.apple.quarantine museum-file-explorer`).
       - name: Package
         run: |
           mkdir -p dist universal

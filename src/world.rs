@@ -109,7 +109,7 @@ struct PortalClip {
 
 impl MaterialExtension for PortalClip {
     fn fragment_shader() -> ShaderRef {
-        "embedded://file_viewer_3d/portal_clip.wesl".into()
+        "embedded://museum_file_explorer/portal_clip.wesl".into()
     }
 
     fn enable_shadows() -> bool {
