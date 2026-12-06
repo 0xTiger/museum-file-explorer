@@ -140,3 +140,47 @@ jobs:
         with:
           files: dist/*
           generate_release_notes: true
+
+  # Regenerates the formula in 0xTiger/homebrew-tap for the new release, so
+  # `brew install 0xTiger/tap/museum-file-explorer` and `brew upgrade` pick it
+  # up. Needs the HOMEBREW_REPO_GITHUB_TOKEN secret: a fine-grained token with
+  # Contents read and write on homebrew-tap only.
+  homebrew:
+    name: Update Homebrew tap
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: main
+      - uses: actions/checkout@v4
+        with:
+          repository: 0xTiger/homebrew-tap
+          token: ${{ secrets.HOMEBREW_REPO_GITHUB_TOKEN }}
+          path: tap
+
+      - name: Write formula
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          base="https://github.com/${{ github.repository }}/releases/download/$TAG"
+          sha() { curl -fsSL "$base/$BIN-$1.tar.gz.sha256" | cut -d' ' -f1; }
+          mkdir -p tap/Formula
+          main/.github/scripts/homebrew-formula.sh "${TAG#v}" \
+            "$(sha universal-apple-darwin)" \
+            "$(sha x86_64-unknown-linux-gnu)" \
+            "$(sha aarch64-unknown-linux-gnu)" \
+            > tap/Formula/$BIN.rb
+          cat tap/Formula/$BIN.rb
+
+      - name: Push to tap
+        working-directory: tap
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula
+          git diff --cached --quiet && { echo "Formula unchanged"; exit 0; }
+          git commit -m "$BIN ${TAG#v}"
+          git push
