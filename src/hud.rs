@@ -10,7 +10,7 @@ use crate::gitlog;
 use crate::imageview::ImagePreview;
 use crate::markdown::{self, Content, Span};
 use crate::player::{LookTarget, Player, Preview};
-use crate::world::{Explorer, InteractKind, Interactable, VisibleRooms, WorldLabel};
+use crate::world::{CommitsLabel, Explorer, InteractKind, Interactable, VisibleRooms, WorldLabel};
 
 /// Labels of other rooms are only shown this close (they'd show through walls).
 const OTHER_ROOM_LABEL_RANGE: f32 = 5.0;
@@ -23,6 +23,7 @@ impl Plugin for HudPlugin {
             Update,
             (
                 update_labels,
+                update_commits_labels,
                 update_path_text,
                 update_target_text,
                 update_preview,
@@ -564,6 +565,18 @@ fn update_labels(
             _ => {
                 vis.set_if_neq(Visibility::Hidden);
             }
+        }
+    }
+}
+
+/// Fills in the number of commits on the doorways to history halls, as git
+/// gets them counted.
+fn update_commits_labels(mut labels: Query<(&mut CommitsLabel, &mut Text)>) {
+    for (mut label, mut text) in &mut labels {
+        let count = gitlog::count(&label.repo);
+        if count != label.shown {
+            label.shown = count;
+            text.0 = gitlog::door_label(count);
         }
     }
 }

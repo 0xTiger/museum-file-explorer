@@ -402,7 +402,8 @@ pub struct LampRow {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LabelStyle {
     Plain,
-    /// The doorway and the heading of a git history hall.
+    /// The doorway of a git history hall, which says how many commits it
+    /// has.
     Git,
     /// A milestone where the month changes.
     Month,

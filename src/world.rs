@@ -488,6 +488,14 @@ pub struct WorldLabel {
     pub range: f32,
 }
 
+/// On the label of the doorway to the history hall of `repo`: it says how
+/// many commits there are, once that is known (`shown`).
+#[derive(Component)]
+pub struct CommitsLabel {
+    pub repo: PathBuf,
+    pub shown: Option<usize>,
+}
+
 #[derive(Resource)]
 struct Assets3d {
     floor: Mat,
@@ -1556,7 +1564,8 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     for dr in subfolder_doors {
         let at = dr.point - dr.outward * 0.3 + Vec3::Y * (DOOR_H + 0.45);
         if dr.arched {
-            b.label_styled(at, dr.entry.name.clone(), LabelStyle::Git);
+            // The count is filled in once git has it (see `CommitsLabel`).
+            b.label_styled(at, gitlog::door_label(None), LabelStyle::Git);
         } else {
             b.label(at, format!("{}/", dr.entry.name));
         }
@@ -1885,7 +1894,7 @@ fn spawn_room(
                 LABEL_RANGE,
             ),
         };
-        commands.spawn((
+        let mut label = commands.spawn((
             WorldLabel {
                 anchor,
                 room: l.path.clone(),
@@ -1911,6 +1920,12 @@ fn spawn_room(
             UiTransform::default(),
             Visibility::Hidden,
         ));
+        if style == LabelStyle::Git {
+            label.insert(CommitsLabel {
+                repo: l.path.clone(),
+                shown: None,
+            });
+        }
     }
 
     Spawned {

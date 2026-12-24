@@ -35,8 +35,9 @@ use bevy::prelude::*;
 use crate::fsread::{EntryKind, FsEntry};
 use crate::layout::{Caption, Door, LabelStyle, LampRow, MIN_ROOM_W, Place, RoomLayout, Sign, Wall};
 
-/// Name of the hall, as the last part of its path and on its doorway.
-pub const ROOM_NAME: &str = "git log --oneline --graph --all";
+/// Name of the hall, as the last part of its path. A repository with a
+/// real entry of that name in its root gets no hall (see [`door`]).
+pub const ROOM_NAME: &str = "commits";
 
 /// Commits in one gallery.
 const GALLERY: usize = 50;
@@ -220,13 +221,45 @@ struct History {
     complete: bool,
     /// Whether git is running to list more.
     fetching: bool,
-    /// Commits in the repository, once counted.
-    total: Option<usize>,
 }
 
 /// Histories by repository root, kept until [`forget`].
 static HISTORIES: LazyLock<Mutex<HashMap<PathBuf, History>>> = LazyLock::new(Mutex::default);
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Commits in repositories by root, once git has counted them, each with
+/// what tells its counting from a later one. Kept until [`forget`].
+static COUNTS: LazyLock<Mutex<HashMap<PathBuf, (u64, Option<usize>)>>> = LazyLock::new(Mutex::default);
+
+/// How many commits `repo` has, once git has counted them: the first call
+/// sets it counting in the background. Stays `None` if git fails.
+pub fn count(repo: &Path) -> Option<usize> {
+    let mut counts = COUNTS.lock().unwrap();
+    if let Some((_, count)) = counts.get(repo) {
+        return *count;
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    counts.insert(repo.to_path_buf(), (id, None));
+    let repo = repo.to_path_buf();
+    std::thread::spawn(move || {
+        let count = git(&repo, &["rev-list", "--all", "--count"]).and_then(|n| n.trim().parse().ok());
+        // Forgotten in the meantime: nobody is waiting for this.
+        if let Some(slot) = COUNTS.lock().unwrap().get_mut(&repo).filter(|c| c.0 == id) {
+            slot.1 = count;
+        }
+    });
+    None
+}
+
+/// What the doorway to a history hall says, given its repository's
+/// [`count`].
+pub fn door_label(count: Option<usize>) -> String {
+    match count {
+        None => "commits".into(),
+        Some(1) => "1 commit".into(),
+        Some(n) => format!("{n} commits"),
+    }
+}
 
 /// Runs git in `repo` and returns what it printed, if it succeeded.
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
@@ -303,11 +336,7 @@ fn request(repo: &Path, history: &mut History, need: usize) {
     let (repo, id, skip) = (repo.to_path_buf(), history.id, history.commits.len());
     std::thread::spawn(move || {
         let batch = fetch(&repo, skip, BATCH);
-        // Counted once, for the HUD; only worth it if there is more to come.
         let more = batch.as_ref().is_some_and(|b| b.len() == BATCH);
-        let total = (skip == 0 && more)
-            .then(|| git(&repo, &["rev-list", "--all", "--count"])?.trim().parse().ok())
-            .flatten();
         let mut histories = HISTORIES.lock().unwrap();
         // Forgotten in the meantime: nobody is waiting for this.
         let Some(history) = histories.get_mut(&repo).filter(|h| h.id == id) else {
@@ -319,15 +348,13 @@ fn request(repo: &Path, history: &mut History, need: usize) {
             history.graph.push(&c);
             history.commits.push(c);
         }
-        if total.is_some() {
-            history.total = total;
-        }
     });
 }
 
 /// Forgets the histories listed so far, so they are read again.
 pub fn forget() {
     HISTORIES.lock().unwrap().clear();
+    COUNTS.lock().unwrap().clear();
 }
 
 fn entry(name: String, path: PathBuf, kind: EntryKind) -> FsEntry {
@@ -448,7 +475,7 @@ pub fn describe(path: &Path) -> Option<(PathBuf, String)> {
     let history = histories.get(repo)?;
     let (start, cap) = span(gallery);
     let end = cap.min(history.commits.len());
-    let total = match history.total {
+    let total = match count(repo) {
         _ if history.complete => format!(" of {}", history.commits.len()),
         Some(total) => format!(" of {total}"),
         None => String::new(),
@@ -520,7 +547,6 @@ pub fn layout(path: &Path) -> RoomLayout {
         graph: Graph::default(),
         complete: false,
         fetching: false,
-        total: None,
     });
     // The next gallery's width decides where the two meet, so that one has
     // to be known as well; one commit more than it holds tells where its
@@ -741,14 +767,6 @@ pub fn layout(path: &Path) -> RoomLayout {
         }
     }
 
-    if start == 0 {
-        let name = repo.file_name().unwrap_or(repo.as_os_str()).to_string_lossy();
-        l.captions.push(Caption {
-            pos: Vec3::new(0.0, 2.3, -1.4),
-            text: format!("{name}\ngit log, newest first"),
-            style: LabelStyle::Git,
-        });
-    }
     l.paint = paint;
     l
 }
