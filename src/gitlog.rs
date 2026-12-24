@@ -1,49 +1,73 @@
-//! A git repository's history as a room: what `git log --oneline --graph
-//! --all` prints, laid out on the floor of a long hall off the repository's
+//! A git repository's history as rooms: what `git log --oneline --graph
+//! --all` prints, laid out on the floor of a hall off the repository's
 //! root. The branch paths run along the floor, newest commit nearest the
 //! entrance; each commit has a placard beside the graph, and a milestone
 //! stands wherever the month changes.
 //!
-//! The hall is not a folder: its path is the repository's root joined with
-//! [`ROOM_NAME`], and each commit's is that joined with its short hash.
+//! The hall is a chain of galleries of [`GALLERY`] commits each, every one
+//! starting where the one before ends. Being rooms like any other, they
+//! are laid out, built, drawn and dropped again by the same means as
+//! folders (see `world.rs`), however long the history is. But they are
+//! joined openly, with no wall, doorway or corridor between them (see
+//! `Door::open`), and share one grid for the graph, one line of placards
+//! and one row of lamps, so the hall looks like a single room. Each gallery
+//! is as wide as the branch paths in it need: the placards' side wall runs
+//! straight, the other steps in and out.
+//!
+//! None of them is a folder: the first gallery's path is the repository's
+//! root joined with [`ROOM_NAME`], each further one's is the previous one's
+//! joined with the number of commits before it, and a commit's is its
+//! gallery's joined with its short hash.
 //!
 //! Git is run as a program (`git log`, `git rev-list`, `git show`), which
-//! only reads the repository. Where it is missing or fails there is simply
-//! no hall. It runs in the background: a repository whose history takes
-//! longer than [`GRACE`] to list gets its doorway when the list arrives.
+//! only reads the repository. Where it is missing there is no hall. The
+//! history is listed in the background, a batch at a time as galleries are
+//! asked for; a gallery is laid out once its batch has arrived.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
-use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use bevy::prelude::*;
 
 use crate::fsread::{EntryKind, FsEntry};
-use crate::layout::{Caption, LabelStyle, MAX_ROOM_W, MIN_ROOM_W, RoomLayout, Sign};
+use crate::layout::{Caption, Door, LabelStyle, LampRow, MIN_ROOM_W, Place, RoomLayout, Sign, Wall};
 
 /// Name of the hall, as the last part of its path and on its doorway.
 pub const ROOM_NAME: &str = "git log --oneline --graph --all";
 
-/// Most commits laid out (the newest ones).
-const MAX_COMMITS: usize = 300;
-/// How long the first request for a repository's history waits for git
-/// before carrying on without it.
-const GRACE: Duration = Duration::from_millis(200);
+/// Commits in one gallery.
+const GALLERY: usize = 50;
+/// Commits asked of git at a time.
+const BATCH: usize = 200;
 
 /// Floor between one commit and the next.
 const ROW: f32 = 1.0;
-/// z distance from the entrance to the newest commit.
-const TOP: f32 = 3.0;
-/// Spacing of the branch paths, unless there are too many to fit.
-const LANE_MAX: f32 = 0.7;
-/// Widest the graph gets; with more paths they move closer together.
-const GRAPH_MAX_W: f32 = 7.0;
-/// From the last path to the row of placards.
+/// Floor between the entrance and the first commit, and commits in the
+/// first gallery, which that floor makes as long as the others.
+const LEAD: f32 = 5.0;
+const FIRST: usize = GALLERY - 5;
+/// Floor between the last commit and the far wall.
+const END: f32 = 5.0;
+/// Spacing of the hall's ceiling lamps; every gallery but the last is a
+/// whole number of them long, so they stay evenly spaced from one gallery
+/// to the next.
+const LAMP_STEP: f32 = 10.0;
+/// The lamps' distance from the placards' side wall.
+const LAMP_X: f32 = 4.0;
+/// Lamps of a neighbouring gallery near enough to light this one.
+const LAMPS_BEYOND: usize = 2;
+/// From the side wall to the row of placards, and from that to the first
+/// branch path.
+const SIGN_X: f32 = 1.2;
 const SIGN_GAP: f32 = 1.0;
-/// Free floor on either side of the graph and its placards.
+/// Spacing and width of the branch paths, and size of a commit on them.
+const LANE: f32 = 0.7;
+const LINE_W: f32 = 0.12;
+const NODE: f32 = 0.34;
+/// Free floor beyond the last branch path.
 const SIDE: f32 = 1.6;
 /// How far along a row a path that changes column runs at a slant.
 const BEND: f32 = 0.6;
@@ -75,20 +99,134 @@ struct Commit {
     subject: String,
 }
 
-struct GitLog {
-    /// Newest first, parents after their children.
-    commits: Vec<Commit>,
-    /// Commits in the repository, of which `commits` are the newest.
-    total: usize,
+/// A branch path between two rows of the graph.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bend {
+    Straight,
+    /// Leaves its column at a slant, then runs straight: out of a commit.
+    Start,
+    /// Runs straight, then slants into its new column: into a commit.
+    End,
 }
 
-enum Slot {
-    Running(Receiver<Option<Arc<GitLog>>>),
-    Done(Option<Arc<GitLog>>),
+#[derive(Debug)]
+struct Seg {
+    /// From this row to the next.
+    row: usize,
+    from: usize,
+    to: usize,
+    color: usize,
+    bend: Bend,
+}
+
+/// A path on its way down to the commit it leads to.
+struct Lane {
+    expect: String,
+    color: usize,
+    /// Column the path is in at the row above the one being laid out: its
+    /// own, or that of the commit it has just left.
+    from: usize,
+    /// Columns of other commits in that row that lead here too.
+    extra: Vec<usize>,
+}
+
+/// The graph of the commits listed so far, which grows a commit at a time.
+#[derive(Default)]
+struct Graph {
+    /// Column and colour of each commit.
+    nodes: Vec<(usize, usize)>,
+    /// In order of their rows.
+    segs: Vec<Seg>,
+    lanes: Vec<Option<Lane>>,
+    colors: usize,
+}
+
+impl Graph {
+    fn free_lane(&mut self) -> usize {
+        self.lanes.iter().position(Option::is_none).unwrap_or_else(|| {
+            self.lanes.push(None);
+            self.lanes.len() - 1
+        })
+    }
+
+    fn new_color(&mut self) -> usize {
+        self.colors += 1;
+        self.colors - 1
+    }
+
+    /// Adds the next commit (children come before parents): it takes over
+    /// the leftmost path leading to it, or starts one in the first free
+    /// column; its first parent carries the path on, further parents get
+    /// paths of their own.
+    fn push(&mut self, c: &Commit) {
+        let row = self.nodes.len();
+        let leads_here = |l: &Option<Lane>| l.as_ref().is_some_and(|l| l.expect == c.hash);
+        let (col, color) = match self.lanes.iter().position(leads_here) {
+            Some(k) => (k, self.lanes[k].as_ref().map_or(0, |l| l.color)),
+            None => (self.free_lane(), self.new_color()),
+        };
+        // Every path comes down a row, those leading here into this column.
+        for (k, lane) in self.lanes.iter_mut().enumerate() {
+            let Some(lane) = lane else { continue };
+            let to = if lane.expect == c.hash { col } else { k };
+            let bend = match (lane.from == k, to == k) {
+                (true, true) => Bend::Straight,
+                (true, false) => Bend::End,
+                (false, _) => Bend::Start,
+            };
+            self.segs.push(Seg { row: row - 1, from: lane.from, to, color: lane.color, bend });
+            for from in lane.extra.drain(..) {
+                self.segs.push(Seg { row: row - 1, from, to, color: lane.color, bend: Bend::Start });
+            }
+            lane.from = k;
+        }
+        for lane in self.lanes.iter_mut().filter(|l| leads_here(l)) {
+            *lane = None;
+        }
+        self.nodes.push((col, color));
+        for (i, parent) in c.parents.iter().enumerate() {
+            if let Some(lane) = self.lanes.iter_mut().flatten().find(|l| l.expect == *parent) {
+                lane.extra.push(col);
+                continue;
+            }
+            let (k, color) = if i == 0 { (col, color) } else { (self.free_lane(), self.new_color()) };
+            self.lanes[k] = Some(Lane { expect: parent.clone(), color, from: col, extra: Vec::new() });
+        }
+    }
+
+    /// Paths that run on below the last row, to commits not listed (yet):
+    /// (column in the last row, column below it, colour).
+    fn tails(&self) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for (k, lane) in self.lanes.iter().enumerate() {
+            if let Some(lane) = lane {
+                let from = std::iter::once(lane.from).chain(lane.extra.iter().copied());
+                out.extend(from.map(|f| (f, k, lane.color)));
+            }
+        }
+        out
+    }
+}
+
+/// What is known of a repository's history: its newest commits, as far as
+/// galleries have been asked for.
+struct History {
+    /// Tells this listing from a later one of the same repository.
+    id: u64,
+    /// Newest first, parents after their children.
+    commits: Vec<Commit>,
+    graph: Graph,
+    /// Whether `commits` is the whole history (or all git would give).
+    complete: bool,
+    /// Whether git is running to list more.
+    fetching: bool,
+    /// Commits in the repository, once counted.
+    total: Option<usize>,
 }
 
 /// Histories by repository root, kept until [`forget`].
-static LOGS: LazyLock<Mutex<HashMap<PathBuf, Slot>>> = LazyLock::new(Mutex::default);
+static HISTORIES: LazyLock<Mutex<HashMap<PathBuf, History>>> = LazyLock::new(Mutex::default);
+static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 /// Runs git in `repo` and returns what it printed, if it succeeded.
 fn git(repo: &Path, args: &[&str]) -> Option<String> {
@@ -113,7 +251,14 @@ fn git(repo: &Path, args: &[&str]) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-fn fetch(repo: &Path) -> Option<GitLog> {
+/// Whether there is a git to run. Asked once.
+fn git_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| git(Path::new("."), &["--version"]).is_some())
+}
+
+/// Up to `count` commits after the newest `skip`, or `None` if git fails.
+fn fetch(repo: &Path, skip: usize, count: usize) -> Option<Vec<Commit>> {
     // `--graph` lists in topological order; so does this.
     let out = git(
         repo,
@@ -121,13 +266,14 @@ fn fetch(repo: &Path) -> Option<GitLog> {
             "log",
             "--all",
             "--topo-order",
-            &format!("--max-count={MAX_COMMITS}"),
+            &format!("--skip={skip}"),
+            &format!("--max-count={count}"),
             "--no-show-signature",
             "--no-color",
             "--format=%H%x1f%P%x1f%h%x1f%an%x1f%ci%x1f%D%x1f%s",
         ],
     )?;
-    let commits: Vec<Commit> = out
+    let commits = out
         .lines()
         .filter_map(|line| {
             let mut f = line.splitn(7, '\x1f');
@@ -143,69 +289,48 @@ fn fetch(repo: &Path) -> Option<GitLog> {
             })
         })
         .collect();
-    if commits.is_empty() {
-        return None;
-    }
-    let total = if commits.len() < MAX_COMMITS {
-        commits.len()
-    } else {
-        git(repo, &["rev-list", "--all", "--count"])
-            .and_then(|n| n.trim().parse().ok())
-            .unwrap_or(commits.len())
-    };
-    Some(GitLog { commits, total })
+    Some(commits)
 }
 
-/// The history of the repository at `repo`, if git has listed it. The first
-/// request starts git and waits [`GRACE`] for it; a list that takes longer
-/// is announced by [`arrived`].
-fn log(repo: &Path) -> Option<Arc<GitLog>> {
-    let mut logs = LOGS.lock().unwrap();
-    if !logs.contains_key(repo) {
-        let (tx, rx) = mpsc::channel();
-        let dir = repo.to_path_buf();
-        std::thread::spawn(move || {
-            let _ = tx.send(fetch(&dir).map(Arc::new));
-        });
-        let slot = match rx.recv_timeout(GRACE) {
-            Ok(log) => Slot::Done(log),
-            Err(RecvTimeoutError::Timeout) => Slot::Running(rx),
-            Err(RecvTimeoutError::Disconnected) => Slot::Done(None),
-        };
-        logs.insert(repo.to_path_buf(), slot);
+/// Makes sure the newest `need` commits of `history` get listed: if they
+/// aren't and git isn't already at it, runs git in the background for the
+/// next batch.
+fn request(repo: &Path, history: &mut History, need: usize) {
+    if history.complete || history.fetching || history.commits.len() >= need {
+        return;
     }
-    match &logs[repo] {
-        Slot::Done(log) => log.clone(),
-        Slot::Running(_) => None,
-    }
-}
-
-/// Repositories whose history has been listed since [`log`] gave up waiting
-/// for it: their rooms were laid out without the hall's doorway.
-pub fn arrived() -> Vec<PathBuf> {
-    let mut logs = LOGS.lock().unwrap();
-    let mut out = Vec::new();
-    for (repo, slot) in logs.iter_mut() {
-        let Slot::Running(rx) = slot else { continue };
-        let log = match rx.try_recv() {
-            Ok(log) => log,
-            Err(TryRecvError::Empty) => continue,
-            Err(TryRecvError::Disconnected) => None,
+    history.fetching = true;
+    let (repo, id, skip) = (repo.to_path_buf(), history.id, history.commits.len());
+    std::thread::spawn(move || {
+        let batch = fetch(&repo, skip, BATCH);
+        // Counted once, for the HUD; only worth it if there is more to come.
+        let more = batch.as_ref().is_some_and(|b| b.len() == BATCH);
+        let total = (skip == 0 && more)
+            .then(|| git(&repo, &["rev-list", "--all", "--count"])?.trim().parse().ok())
+            .flatten();
+        let mut histories = HISTORIES.lock().unwrap();
+        // Forgotten in the meantime: nobody is waiting for this.
+        let Some(history) = histories.get_mut(&repo).filter(|h| h.id == id) else {
+            return;
         };
-        if log.is_some() {
-            out.push(repo.clone());
+        history.fetching = false;
+        history.complete = !more;
+        for c in batch.unwrap_or_default() {
+            history.graph.push(&c);
+            history.commits.push(c);
         }
-        *slot = Slot::Done(log);
-    }
-    out
+        if total.is_some() {
+            history.total = total;
+        }
+    });
 }
 
 /// Forgets the histories listed so far, so they are read again.
 pub fn forget() {
-    LOGS.lock().unwrap().retain(|_, slot| matches!(slot, Slot::Running(_)));
+    HISTORIES.lock().unwrap().clear();
 }
 
-fn entry(name: String, path: PathBuf, kind: EntryKind, children: Option<usize>) -> FsEntry {
+fn entry(name: String, path: PathBuf, kind: EntryKind) -> FsEntry {
     FsEntry {
         name,
         path,
@@ -213,20 +338,36 @@ fn entry(name: String, path: PathBuf, kind: EntryKind, children: Option<usize>) 
         is_symlink: false,
         broken_link: false,
         size: 0,
-        child_count: children,
+        child_count: None,
         modified: None,
         readonly: true,
         executable: false,
     }
 }
 
-/// Whether `path` is a repository's history hall rather than a folder.
+/// If `path` is in a repository's history hall (a gallery, or a commit in
+/// one) rather than on disk: the repository's root, the hall's path, and
+/// how many levels below the hall `path` is (0 for the first gallery).
+fn locate(path: &Path) -> Option<(&Path, &Path, usize)> {
+    let (below, hall) = path
+        .ancestors()
+        .enumerate()
+        .find(|(_, a)| a.file_name().is_some_and(|n| n == ROOM_NAME))?;
+    // A real folder of that name is just a folder.
+    if hall.symlink_metadata().is_ok() {
+        return None;
+    }
+    Some((hall.parent()?, hall, below))
+}
+
+/// Whether `path` is a gallery of a repository's history hall rather than
+/// a folder.
 pub fn is_log_room(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n == ROOM_NAME) && path.symlink_metadata().is_err()
+    locate(path).is_some()
 }
 
 /// The doorway to the history hall of `dir`, if `dir` is the root of a git
-/// repository whose history git can list.
+/// repository and there is a git to list its history with.
 pub fn door(dir: &Path) -> Option<FsEntry> {
     // A worktree's or submodule's `.git` is a file.
     if !dir.join(".git").exists() {
@@ -234,17 +375,96 @@ pub fn door(dir: &Path) -> Option<FsEntry> {
     }
     let path = dir.join(ROOM_NAME);
     // In the unlikely case of a real entry of that name, it keeps the name.
-    if path.symlink_metadata().is_ok() {
+    if path.symlink_metadata().is_ok() || !git_available() {
         return None;
     }
-    let log = log(dir)?;
-    Some(entry(ROOM_NAME.into(), path, EntryKind::Dir, Some(log.commits.len())))
+    Some(entry(ROOM_NAME.into(), path, EntryKind::Dir))
+}
+
+/// The commits of gallery `gallery` of a hall: from the first of these
+/// indices up to (not including) the second, as far as there are any.
+fn span(gallery: usize) -> (usize, usize) {
+    let start = if gallery == 0 { 0 } else { FIRST + (gallery - 1) * GALLERY };
+    (start, FIRST + gallery * GALLERY)
+}
+
+/// The part of a history that one gallery shows.
+struct Part<'a> {
+    /// Index of its first commit, and one past its last.
+    start: usize,
+    end: usize,
+    /// Whether another gallery follows.
+    has_next: bool,
+    /// Paths between its rows and across its ends.
+    segs: &'a [Seg],
+    /// In the last gallery, paths that run on to commits git didn't list.
+    tails: Vec<(usize, usize, usize)>,
+    /// Columns of the graph in use here.
+    tracks: usize,
+}
+
+impl Part<'_> {
+    /// Width of the gallery: room for its columns, at their fixed spacing.
+    fn width(&self) -> f32 {
+        (SIGN_X + SIGN_GAP + LANE * (self.tracks - 1) as f32 + SIDE).max(MIN_ROOM_W)
+    }
+
+    /// Length of the gallery.
+    fn depth(&self) -> f32 {
+        let lead = if self.start == 0 { LEAD } else { 0.0 };
+        lead + (self.end - self.start) as f32 * ROW + if self.has_next { 0.0 } else { END }
+    }
+}
+
+/// Gallery `gallery` of `history`, once git has listed enough to know all
+/// of it: its commits, and one more or the end of the history.
+fn part(history: &History, gallery: usize) -> Option<Part<'_>> {
+    let (start, cap) = span(gallery);
+    let len = history.commits.len();
+    let end = cap.min(len);
+    let has_next = len > end;
+    if end <= start || !(has_next || history.complete) {
+        return None;
+    }
+    let all = &history.graph.segs;
+    let first = all.partition_point(|s| s.row + 1 < start);
+    let last = all.partition_point(|s| s.row < end);
+    let segs = &all[first..last];
+    let tails = if has_next { Vec::new() } else { history.graph.tails() };
+    let cols = history.graph.nodes[start..end]
+        .iter()
+        .map(|n| n.0)
+        .chain(segs.iter().flat_map(|s| [s.from, s.to]))
+        .chain(tails.iter().flat_map(|t| [t.0, t.1]));
+    let tracks = cols.max().map_or(1, |c| c + 1);
+    Some(Part { start, end, has_next, segs, tails, tracks })
+}
+
+/// What the HUD says of the gallery at `path` in place of its path and its
+/// contents: the hall's path, and which commits are here.
+pub fn describe(path: &Path) -> Option<(PathBuf, String)> {
+    let (repo, hall, gallery) = locate(path)?;
+    let histories = HISTORIES.lock().unwrap();
+    let history = histories.get(repo)?;
+    let (start, cap) = span(gallery);
+    let end = cap.min(history.commits.len());
+    let total = match history.total {
+        _ if history.complete => format!(" of {}", history.commits.len()),
+        Some(total) => format!(" of {total}"),
+        None => String::new(),
+    };
+    let commits = if end > start {
+        format!("commits {}-{end}{total}, newest first", start + 1)
+    } else {
+        "no commits".into()
+    };
+    Some((hall.to_path_buf(), commits))
 }
 
 /// What `git show --stat` prints for the commit behind a placard, whose
-/// path is the hall's joined with the commit's hash.
+/// path is its gallery's joined with the commit's hash.
 pub fn show(commit: &Path) -> String {
-    let found = commit.parent().and_then(Path::parent).zip(commit.file_name());
+    let found = locate(commit).map(|(repo, ..)| repo).zip(commit.file_name());
     let Some((repo, hash)) = found else {
         return "<not a commit>".into();
     };
@@ -263,116 +483,10 @@ pub fn show(commit: &Path) -> String {
     }
 }
 
-/// A branch path between two rows of the graph.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Bend {
-    Straight,
-    /// Leaves its column at a slant, then runs straight: out of a commit.
-    Start,
-    /// Runs straight, then slants into its new column: into a commit.
-    End,
-}
-
-#[derive(Debug)]
-struct Seg {
-    /// From this row to the next.
-    row: usize,
-    from: usize,
-    to: usize,
-    color: usize,
-    bend: Bend,
-}
-
-struct Graph {
-    /// Column and colour of each commit.
-    nodes: Vec<(usize, usize)>,
-    segs: Vec<Seg>,
-    cols: usize,
-    /// Paths that run on below the last row, to commits not laid out:
-    /// (column in the last row, column below it, colour).
-    tails: Vec<(usize, usize, usize)>,
-}
-
-/// A path on its way down to the commit it leads to.
-struct Lane {
-    expect: String,
-    color: usize,
-    /// Column the path is in at the row above the one being laid out: its
-    /// own, or that of the commit it has just left.
-    from: usize,
-    /// Columns of other commits in that row that lead here too.
-    extra: Vec<usize>,
-}
-
-/// Arranges commits (children before parents) into columns: each commit
-/// takes over the leftmost path leading to it, or starts one in the first
-/// free column; its first parent carries the path on, further parents get
-/// paths of their own.
-fn graph(commits: &[Commit]) -> Graph {
-    fn free(lanes: &mut Vec<Option<Lane>>) -> usize {
-        lanes.iter().position(Option::is_none).unwrap_or_else(|| {
-            lanes.push(None);
-            lanes.len() - 1
-        })
-    }
-    let mut lanes: Vec<Option<Lane>> = Vec::new();
-    let mut colors = 0;
-    let mut out = Graph { nodes: Vec::new(), segs: Vec::new(), cols: 0, tails: Vec::new() };
-    for (row, c) in commits.iter().enumerate() {
-        let leads_here = |l: &Option<Lane>| l.as_ref().is_some_and(|l| l.expect == c.hash);
-        let (col, color) = match lanes.iter().position(leads_here) {
-            Some(k) => (k, lanes[k].as_ref().map_or(0, |l| l.color)),
-            None => {
-                colors += 1;
-                (free(&mut lanes), colors - 1)
-            }
-        };
-        // Every path comes down a row, those leading here into this column.
-        for (k, lane) in lanes.iter_mut().enumerate() {
-            let Some(lane) = lane else { continue };
-            let to = if lane.expect == c.hash { col } else { k };
-            let bend = match (lane.from == k, to == k) {
-                (true, true) => Bend::Straight,
-                (true, false) => Bend::End,
-                (false, _) => Bend::Start,
-            };
-            out.segs.push(Seg { row: row - 1, from: lane.from, to, color: lane.color, bend });
-            for from in lane.extra.drain(..) {
-                out.segs.push(Seg { row: row - 1, from, to, color: lane.color, bend: Bend::Start });
-            }
-            lane.from = k;
-        }
-        for lane in lanes.iter_mut().filter(|l| leads_here(l)) {
-            *lane = None;
-        }
-        out.nodes.push((col, color));
-        for (i, parent) in c.parents.iter().enumerate() {
-            if let Some(lane) = lanes.iter_mut().flatten().find(|l| l.expect == *parent) {
-                lane.extra.push(col);
-                continue;
-            }
-            let (k, color) = if i == 0 {
-                (col, color)
-            } else {
-                colors += 1;
-                (free(&mut lanes), colors - 1)
-            };
-            lanes[k] = Some(Lane { expect: parent.clone(), color, from: col, extra: Vec::new() });
-        }
-    }
-    out.cols = lanes.len().max(1);
-    for (k, lane) in lanes.iter().enumerate() {
-        if let Some(lane) = lane {
-            let from = std::iter::once(lane.from).chain(lane.extra.iter().copied());
-            out.tails.extend(from.map(|f| (f, k, lane.color)));
-        }
-    }
-    out
-}
-
-/// Lays out the history hall at `path` (see [`is_log_room`]).
+/// Lays out the gallery at `path` (see [`is_log_room`]). Until git has
+/// listed its commits, and the next gallery's, the result is `pending`: an
+/// empty room, to be asked for again.
 pub fn layout(path: &Path) -> RoomLayout {
-    let repo = path.parent().unwrap_or(path);
     let mut l = RoomLayout {
         path: path.to_path_buf(),
         width: MIN_ROOM_W,
@@ -388,32 +502,84 @@ pub fn layout(path: &Path) -> RoomLayout {
         books_not_shown: 0,
         rooms_not_shown: 0,
         error: None,
+        pending: false,
         arched: true,
+        entrance: None,
+        lamps: None,
         paint: Vec::new(),
         signs: Vec::new(),
         captions: Vec::new(),
     };
-    let Some(log) = log(repo) else {
-        l.error = Some("git has not listed this repository's history".into());
+    let Some((repo, _, gallery)) = locate(path) else {
         return l;
     };
-    let commits = &log.commits;
-    let g = graph(commits);
+    let mut histories = HISTORIES.lock().unwrap();
+    let history = histories.entry(repo.to_path_buf()).or_insert_with(|| History {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        commits: Vec::new(),
+        graph: Graph::default(),
+        complete: false,
+        fetching: false,
+        total: None,
+    });
+    // The next gallery's width decides where the two meet, so that one has
+    // to be known as well; one commit more than it holds tells where its
+    // paths go on to.
+    let need = span(gallery + 1).1 + 1;
+    request(repo, history, need);
+    if !history.complete && history.commits.len() < need {
+        l.pending = true;
+        return l;
+    }
+    let Some(part) = part(history, gallery) else {
+        l.error = Some("git lists no commits here".into());
+        return l;
+    };
+    let (start, end, has_next) = (part.start, part.end, part.has_next);
+    let commits = &history.commits[start..end];
+    let nodes = &history.graph.nodes[start..end];
+    l.width = part.width();
+    l.depth = part.depth();
+    let (hw, depth) = (l.width / 2.0, l.depth);
 
-    let pitch = (GRAPH_MAX_W / g.cols as f32).min(LANE_MAX);
-    let graph_w = pitch * (g.cols - 1) as f32;
-    let block_w = graph_w + SIGN_GAP;
-    let lane_x = |col: usize| -block_w / 2.0 + col as f32 * pitch;
-    let row_z = |row: usize| -(TOP + row as f32 * ROW);
-    let sign_x = lane_x(0) + block_w;
-    // Left edge of the graph, where the milestones stand.
-    let edge_x = lane_x(0) - pitch / 2.0 - 0.6;
-    let line_w = (pitch * 0.28).clamp(0.03, 0.12);
-    let node = (pitch * 0.55).clamp(0.08, 0.34);
-    let truncated = log.total > commits.len();
-    let last_z = row_z(commits.len() - 1) - if g.tails.is_empty() { 0.5 } else { ROW };
-    l.width = (block_w + 2.0 * SIDE).clamp(MIN_ROOM_W, MAX_ROOM_W);
-    l.depth = -last_z + 3.0;
+    // Everything is placed from the side wall the placards stand along,
+    // which runs straight through the whole hall, and rows keep their
+    // spacing across the joins: a gallery's ends lie halfway between rows.
+    let sign_x = -hw + SIGN_X;
+    let lane_x = |col: usize| sign_x + SIGN_GAP + col as f32 * LANE;
+    let lead = if start == 0 { LEAD } else { 0.0 };
+    let row_z = |row: usize| -(lead + (row as f32 - start as f32 + 0.5) * ROW);
+
+    // The neighbouring galleries are as wide as their own paths need, and
+    // joined openly: side walls flush along the placards, the opening as
+    // wide as the narrower of the two.
+    let prev = gallery.checked_sub(1).and_then(|g| self::part(history, g));
+    let next = if has_next { self::part(history, gallery + 1) } else { None };
+    l.arched = prev.is_none();
+    l.entrance = prev.as_ref().map(|p| (-hw, -hw + l.width.min(p.width())));
+    if let Some(next) = &next {
+        let open = (-hw, -hw + l.width.min(next.width()));
+        l.doors.push(Door {
+            entry: entry("older commits".into(), path.join(end.to_string()), EntryKind::Dir),
+            wall: Wall::North,
+            point: Vec3::new((open.0 + open.1) / 2.0, 0.0, -depth),
+            outward: Vec3::NEG_Z,
+            child_place: Place { pos: Vec3::new(next.width() / 2.0 - hw, 0.0, -depth), quarter: 0 },
+            floor: 0,
+            arched: false,
+            open: Some(open),
+        });
+    }
+    // One row of lamps for the whole hall.
+    let lamps = ((depth / LAMP_STEP).round() as usize).max(1);
+    l.lamps = Some(LampRow {
+        x: -hw + LAMP_X,
+        z: -LAMP_STEP / 2.0,
+        step: -LAMP_STEP,
+        count: lamps,
+        before: if prev.is_some() { LAMPS_BEYOND } else { 0 },
+        after: if next.is_some() { LAMPS_BEYOND } else { 0 },
+    });
 
     // Everything on the floor is a flat box standing on it; what should
     // show on top where two cross is the taller.
@@ -425,9 +591,25 @@ pub fn layout(path: &Path) -> RoomLayout {
             color,
         ));
     };
-    // A line between two points (x, z), with square caps.
+    // A line from `a` to `b` (x, z; `b` the further from the entrance),
+    // with square caps. A path that crosses into a neighbouring gallery is
+    // cut off where the two meet; the neighbour draws the rest.
+    let near = if prev.is_some() { 0.0 } else { f32::INFINITY };
+    let far = if next.is_some() { -depth } else { f32::NEG_INFINITY };
     let line = |paint: &mut Vec<_>, a: Vec2, b: Vec2, color: usize| {
+        if a.y <= far || b.y >= near {
+            return;
+        }
+        let (cut_a, cut_b) = (a.y > near, b.y < far);
+        let at = |z: f32| a + (b - a) * ((z - a.y) / (b.y - a.y));
+        let (a, b) = (if cut_a { at(near) } else { a }, if cut_b { at(far) } else { b });
         let d = b - a;
+        if d.length() < 1e-6 {
+            return;
+        }
+        let dir = d.normalize();
+        let a = a - dir * if cut_a { 0.0 } else { LINE_W / 2.0 };
+        let b = b + dir * if cut_b { 0.0 } else { LINE_W / 2.0 };
         let rot = if d.x.abs() < 1e-5 { Quat::IDENTITY } else { Quat::from_rotation_y(d.x.atan2(d.y)) };
         let mid = (a + b) / 2.0;
         // Each colour at its own height: crossing paths never share a face.
@@ -435,21 +617,22 @@ pub fn layout(path: &Path) -> RoomLayout {
         paint.push((
             Transform::from_xyz(mid.x, top / 2.0, mid.y)
                 .with_rotation(rot)
-                .with_scale(Vec3::new(line_w, top, d.length() + line_w)),
+                .with_scale(Vec3::new(LINE_W, top, (b - a).length())),
             LANE_COLORS[color % LANE_COLORS.len()],
         ));
     };
 
-    // A dark runner under it all, like the terminal the graph comes from.
+    // A dark runner under it all, like the terminal the graph comes from,
+    // from one end of the hall to the other.
     slab(
         &mut paint,
-        Vec2::new(edge_x - 0.3, last_z),
-        Vec2::new(sign_x + 0.5, row_z(0) + ROW),
+        Vec2::new(sign_x - 0.6, if has_next { -depth } else { row_z(end - 1) - ROW }),
+        Vec2::new(lane_x(part.tracks - 1) + 0.9, if start > 0 { 0.0 } else { row_z(0) + ROW }),
         0.008,
         Color::srgb(0.035, 0.035, 0.045),
     );
 
-    for s in &g.segs {
+    for s in part.segs {
         let (a, b) = (Vec2::new(lane_x(s.from), row_z(s.row)), Vec2::new(lane_x(s.to), row_z(s.row + 1)));
         let bend = if s.from == s.to { Bend::Straight } else { s.bend };
         match bend {
@@ -466,18 +649,19 @@ pub fn layout(path: &Path) -> RoomLayout {
             }
         }
     }
-    for &(from, to, color) in &g.tails {
-        let z = row_z(commits.len() - 1);
+    for &(from, to, color) in &part.tails {
+        let z = row_z(end - 1);
         line(&mut paint, Vec2::new(lane_x(from), z), Vec2::new(lane_x(to), z - BEND * ROW), color);
     }
 
     let wood = Color::srgb(0.2, 0.12, 0.07);
-    for (row, (c, &(col, color))) in commits.iter().zip(&g.nodes).enumerate() {
+    for (i, (c, &(col, color))) in commits.iter().zip(nodes).enumerate() {
+        let row = start + i;
         let (x, z) = (lane_x(col), row_z(row));
         let lane_color = LANE_COLORS[color % LANE_COLORS.len()];
 
         // The commit: a white octagon with its path's colour at the centre.
-        for (size, top, tint) in [(node, 0.04, Color::srgb(0.95, 0.95, 0.95)), (node * 0.5, 0.046, lane_color)] {
+        for (size, top, tint) in [(NODE, 0.04, Color::srgb(0.95, 0.95, 0.95)), (NODE * 0.5, 0.046, lane_color)] {
             for turn in [0.0, std::f32::consts::FRAC_PI_4] {
                 paint.push((
                     Transform::from_xyz(x, top / 2.0, z)
@@ -490,8 +674,8 @@ pub fn layout(path: &Path) -> RoomLayout {
         // A faint line across to its placard, under the paths it crosses.
         slab(
             &mut paint,
-            Vec2::new(x, z - 0.012),
-            Vec2::new(sign_x, z + 0.012),
+            Vec2::new(sign_x, z - 0.012),
+            Vec2::new(x, z + 0.012),
             0.013,
             Color::srgb(0.3, 0.3, 0.33),
         );
@@ -504,7 +688,7 @@ pub fn layout(path: &Path) -> RoomLayout {
             Transform::from_translation(post + Vec3::Y * SIGN_H / 2.0).with_scale(Vec3::new(0.06, SIGN_H, 0.06)),
             wood,
         ));
-        let tilt = Quat::from_rotation_z(SIGN_TILT);
+        let tilt = Quat::from_rotation_z(-SIGN_TILT);
         let centre = post + Vec3::Y * SIGN_H;
         let board = if c.refs.is_empty() { Color::srgb(0.80, 0.75, 0.62) } else { Color::srgb(1.0, 0.88, 0.45) };
         paint.push((
@@ -524,52 +708,45 @@ pub fn layout(path: &Path) -> RoomLayout {
         }
         let half = Vec3::new(0.2, 0.16, 0.39);
         l.signs.push(Sign {
-            entry: entry(info, path.join(&c.short), EntryKind::Other, None),
+            entry: entry(info, path.join(&c.short), EntryKind::Other),
             post,
             min: centre - half,
             max: centre + half,
         });
 
-        // A milestone and a line across the floor where the month changes
-        // (and at the start), named for the month that begins there.
+        // A milestone against the side wall and a line across the floor
+        // where the month changes (and at the very start), named for the
+        // month that begins there. Both lie just inside the commit's own
+        // gallery when it is the first of one.
         let month = |c: &Commit| c.date.get(..7).map(str::to_owned);
-        if row == 0 || month(c) != month(&commits[row - 1]) {
-            let zb = z + ROW / 2.0;
+        if row == 0 || month(c) != month(&history.commits[row - 1]) {
+            let zb = z + ROW / 2.0 - 0.08;
+            let stone_x = -hw + 0.3;
             slab(
                 &mut paint,
-                Vec2::new(edge_x, zb - 0.025),
-                Vec2::new(sign_x + 0.3, zb + 0.025),
+                Vec2::new(stone_x, zb - 0.025),
+                Vec2::new(lane_x(part.tracks - 1) + 0.6, zb + 0.025),
                 0.017,
                 Color::srgb(0.9, 0.75, 0.3),
             );
             paint.push((
-                Transform::from_xyz(edge_x, 0.35, zb).with_scale(Vec3::new(0.34, 0.7, 0.14)),
+                Transform::from_xyz(stone_x, 0.35, zb).with_scale(Vec3::new(0.34, 0.7, 0.14)),
                 Color::srgb(0.5, 0.48, 0.45),
             ));
             l.captions.push(Caption {
-                pos: Vec3::new(edge_x, 0.95, zb),
+                pos: Vec3::new(stone_x, 0.95, zb),
                 text: month(c).unwrap_or_else(|| "?".into()),
                 style: LabelStyle::Month,
             });
         }
     }
 
-    let name = repo.file_name().unwrap_or(repo.as_os_str()).to_string_lossy();
-    let count = if truncated {
-        format!("the newest {} of {} commits", commits.len(), log.total)
-    } else {
-        format!("{} commits, newest first", commits.len())
-    };
-    l.captions.push(Caption {
-        pos: Vec3::new(0.0, 2.3, -1.4),
-        text: format!("{name}\n{count}"),
-        style: LabelStyle::Git,
-    });
-    if truncated {
+    if start == 0 {
+        let name = repo.file_name().unwrap_or(repo.as_os_str()).to_string_lossy();
         l.captions.push(Caption {
-            pos: Vec3::new(0.0, 1.6, last_z - 1.0),
-            text: format!("+{} older commits not shown", log.total - commits.len()),
-            style: LabelStyle::Plain,
+            pos: Vec3::new(0.0, 2.3, -1.4),
+            text: format!("{name}\ngit log, newest first"),
+            style: LabelStyle::Git,
         });
     }
     l.paint = paint;
@@ -590,6 +767,12 @@ mod tests {
             refs: String::new(),
             subject: "a change".into(),
         }
+    }
+
+    fn graph(commits: &[Commit]) -> Graph {
+        let mut g = Graph::default();
+        commits.iter().for_each(|c| g.push(c));
+        g
     }
 
     /// Every commit is joined to each of its parents by a path that leaves
@@ -619,10 +802,10 @@ mod tests {
     fn a_straight_history_is_one_column() {
         let commits = [commit("c", &["b"]), commit("b", &["a"]), commit("a", &[])];
         let g = graph(&commits);
-        assert_eq!(g.cols, 1);
+        assert_eq!(g.lanes.len(), 1);
         assert_eq!(g.segs.len(), 2);
         assert!(g.segs.iter().all(|s| s.bend == Bend::Straight));
-        assert!(g.tails.is_empty());
+        assert!(g.tails().is_empty());
         assert_connected(&commits, &g);
     }
 
@@ -643,12 +826,47 @@ mod tests {
         ];
         let g = graph(&commits);
         assert_eq!(g.nodes.len(), commits.len());
-        assert!(g.cols >= 3);
-        // Paths in the same row lead to different commits, or share a column.
+        assert!(g.lanes.len() >= 3);
         assert_connected(&commits, &g);
+        // Paths are recorded in the order of their rows.
+        assert!(g.segs.windows(2).all(|w| w[0].row <= w[1].row));
         // The path to the commit that isn't listed runs off the end.
-        assert_eq!(g.tails.len(), 1);
+        assert_eq!(g.tails().len(), 1);
         // The merge's second parent gets a colour of its own.
         assert_ne!(g.nodes[0].1, g.nodes[3].1);
+    }
+
+    /// A gallery's path gives its repository and its place in the chain,
+    /// however deep; a commit's path leads back to the repository too.
+    #[test]
+    fn galleries_are_found_by_their_paths() {
+        let repo = std::env::temp_dir().join(format!("fv3d-gitlog-{}", std::process::id()));
+        let hall = repo.join(ROOM_NAME);
+        assert_eq!(locate(&hall), Some((repo.as_path(), hall.as_path(), 0)));
+        let third = hall.join("45").join("95");
+        assert_eq!(locate(&third), Some((repo.as_path(), hall.as_path(), 2)));
+        assert!(is_log_room(&third));
+        assert_eq!(locate(&third.join("abc1234")).map(|l| l.0), Some(repo.as_path()));
+        assert!(!is_log_room(&repo) && !is_log_room(&repo.join("src")));
+    }
+
+    /// Galleries follow one another without a gap, and each but the last
+    /// is a whole number of lamp spacings long, so the lamps of the hall
+    /// stay evenly spaced.
+    #[test]
+    fn galleries_tile_the_history() {
+        assert_eq!(span(0), (0, FIRST));
+        for g in 0..5 {
+            assert_eq!(span(g).1, span(g + 1).0);
+        }
+        let part = |start, end| Part { start, end, has_next: true, segs: &[], tails: Vec::new(), tracks: 1 };
+        for (start, end) in [span(0), span(1), span(7)] {
+            let depth = part(start, end).depth();
+            assert!((depth / LAMP_STEP).fract() == 0.0, "gallery of {depth} m");
+        }
+        // Wider only once the paths need more than the narrowest room has.
+        let wide = Part { tracks: 12, ..part(0, FIRST) };
+        assert_eq!(part(0, FIRST).width(), MIN_ROOM_W);
+        assert!((wide.width() - (SIGN_X + SIGN_GAP + 11.0 * LANE + SIDE)).abs() < 1e-4);
     }
 }

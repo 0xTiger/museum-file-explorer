@@ -232,7 +232,13 @@ fn hotkeys(
         if let (Some(parent), Some(cur_place)) = (cur.parent(), explorer.places.get(&cur).copied())
             && explorer.places.contains_key(parent)
         {
-            let pos = cur_place.apply(Vec3::new(0.0, EYE_HEIGHT, CORRIDOR_LEN + 1.2));
+            // Through the middle of the entrance, which needn't be the
+            // room's own middle where it is an open join.
+            let x = explorer
+                .cached_layout(&cur)
+                .and_then(|l| l.entrance)
+                .map_or(0.0, |(x0, x1)| (x0 + x1) / 2.0);
+            let pos = cur_place.apply(Vec3::new(x, EYE_HEIGHT, CORRIDOR_LEN + 1.2));
             p.set_pose(tf, pos, cur_place.yaw() + PI);
             explorer.set_current(parent.to_path_buf());
         }

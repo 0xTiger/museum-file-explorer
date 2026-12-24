@@ -6,6 +6,7 @@ use bevy::text::LineHeight;
 
 use crate::audioview::{self, AudioPreview};
 use crate::fsread::{self, EntryKind};
+use crate::gitlog;
 use crate::imageview::ImagePreview;
 use crate::markdown::{self, Content, Span};
 use crate::player::{LookTarget, Player, Preview};
@@ -571,24 +572,25 @@ fn update_path_text(explorer: Res<Explorer>, mut text: Single<&mut Text, With<Pa
     if !explorer.is_changed() {
         return;
     }
-    let mut s = format!("Room: {}\n", explorer.current.display());
-    if let Some(l) = explorer.cached_layout(&explorer.current) {
-        if l.signs.is_empty() {
-            s += &format!(
-                "{} books, {} bookcase folders, {} doorways",
-                l.books.len() + l.readme.is_some() as usize,
-                l.shelf_dirs,
-                l.doors.len()
-            );
-        } else {
-            s += &format!("{} commits", l.signs.len());
-        }
+    // A gallery of a repository's history is not a folder with a path of
+    // its own.
+    let gallery = gitlog::describe(&explorer.current);
+    let shown = gallery.as_ref().map_or(explorer.current.as_path(), |(hall, _)| hall);
+    let mut s = format!("Room: {}\n", shown.display());
+    if let Some((_, commits)) = &gallery {
+        s += commits;
+    } else if let Some(l) = explorer.cached_layout(&explorer.current) {
+        s += &format!(
+            "{} books, {} bookcase folders, {} doorways",
+            l.books.len() + l.readme.is_some() as usize,
+            l.shelf_dirs,
+            l.doors.len()
+        );
         if l.floors > 1 {
             s += &format!(", {} floors", l.floors);
         }
     }
-    let has_files = explorer.cached_layout(&explorer.current).is_none_or(|l| l.signs.is_empty());
-    if !explorer.show_hidden && has_files {
+    if !explorer.show_hidden && gallery.is_none() {
         s += "  (hidden files not shown)";
     }
     if text.0 != s {

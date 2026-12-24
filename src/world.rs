@@ -145,7 +145,7 @@ impl Plugin for WorldPlugin {
             .add_systems(
                 Update,
                 (
-                    (late_git_logs, detect_current, refresh_known, stream_rooms, cull_rooms).chain(),
+                    (detect_current, refresh_known, stream_rooms, cull_rooms).chain(),
                     cycle_random_hues,
                 )
                     .in_set(WorldSystems),
@@ -262,6 +262,7 @@ fn link_child(
     let child = &door.entry.path;
     let child_place = parent_place.compose(door.child_place);
     let (room, corridor) = (Cell::Room(child.clone()), Cell::Corridor(child.clone()));
+    let outward = Place::rotate(parent_place.quarter, door.outward);
     // `into_a` is the normal into `a`; the wall spans `corners` (one of its
     // surfaces) to `corners + thickness`.
     let mut add = |a: Cell, b: Cell, corners: [Vec3; 4], thickness: Vec3, into_a: Vec3| {
@@ -279,8 +280,16 @@ fn link_child(
             inward: -into_a,
         });
     };
+    if let Some((x0, x1)) = door.open {
+        // An open join: the two rooms meet directly, across their whole
+        // height, with no corridor between.
+        let (y, z) = (door.point.y, door.point.z);
+        let corners = [(x0, y), (x1, y), (x1, y + ROOM_H), (x0, y + ROOM_H)]
+            .map(|(x, y)| parent_place.apply(Vec3::new(x, y, z)));
+        add(Cell::Room(parent.to_path_buf()), room, corners, outward * 0.02, -outward);
+        return corners_aabb(&corners).distance(pos);
+    }
     let outer = doorway_corners(parent_place, door.point, door.outward);
-    let outward = Place::rotate(parent_place.quarter, door.outward);
     add(Cell::Room(parent.to_path_buf()), corridor.clone(), outer, outward * WALL_T, -outward);
     // The child's entrance is at its local origin, facing +z (into the corridor).
     let inner = doorway_corners(child_place, Vec3::ZERO, Vec3::Z);
@@ -369,11 +378,6 @@ impl Explorer {
     /// in place.
     pub fn reload(&mut self) {
         gitlog::forget();
-        self.rebuild();
-    }
-
-    /// Lays all rooms out again and rebuilds their geometry in place.
-    fn rebuild(&mut self) {
         self.layouts.clear();
         self.despawn_all = true;
     }
@@ -383,7 +387,11 @@ impl Explorer {
             return l.clone();
         }
         let l = Arc::new(layout::compute(path, self.show_hidden, &self.always_show));
-        self.layouts.insert(path.to_path_buf(), l.clone());
+        // A layout that isn't known yet is asked for again next time, and
+        // meanwhile the room is not built (see `stream_rooms`).
+        if !l.pending {
+            self.layouts.insert(path.to_path_buf(), l.clone());
+        }
         l
     }
 
@@ -591,14 +599,6 @@ fn setup_assets(
     commands.insert_resource(ClearColor(Color::srgb(0.02, 0.02, 0.03)));
 }
 
-/// A repository's history that took too long to list arrived after its root
-/// was laid out without the doorway to it: lay the rooms out again.
-fn late_git_logs(mut explorer: ResMut<Explorer>) {
-    if !gitlog::arrived().is_empty() {
-        explorer.rebuild();
-    }
-}
-
 fn room_walkable(l: &RoomLayout, place: Place, floors: usize) -> [Aabb; 2] {
     l.walkable_local(floors).map(|(a, b)| place.aabb(a, b))
 }
@@ -679,8 +679,11 @@ fn refresh_known(
             if let Some(l) = explorer.layouts.get(p) {
                 Some(l.clone())
             } else if dist < SPAWN_DIST && reads > 0 {
-                reads -= 1;
-                Some(explorer.layout(p))
+                let l = explorer.layout(p);
+                // Asking again for a layout that is still pending reads
+                // nothing from disk.
+                reads -= !l.pending as usize;
+                Some(l)
             } else {
                 None
             }
@@ -803,7 +806,7 @@ fn cull_rooms(
     // Start in the current room, or its corridor if the camera is in that.
     let cur = explorer.current.as_path();
     let in_corridor = explorer.cached_layout(cur).zip(explorer.places.get(cur)).is_some_and(
-        |(l, place)| l.has_entrance && room_walkable(l, *place, 1)[1].contains_xz(eye),
+        |(l, place)| l.has_corridor() && room_walkable(l, *place, 1)[1].contains_xz(eye),
     );
     let start = if in_corridor {
         Cell::Corridor(cur.to_path_buf())
@@ -1218,6 +1221,22 @@ impl Builder {
         }
     }
 
+    /// The wall across an end of the room (`z0..z1`) that is openly joined
+    /// to a neighbouring room over the x range `open`: only what sticks out
+    /// past the opening. That covers the end of the neighbour's side wall
+    /// too, which can't be seen from here: the neighbour is only drawn
+    /// where it shows through the opening.
+    #[allow(clippy::too_many_arguments)]
+    fn end_stubs(&mut self, mat: &Mat, y0: f32, height: f32, z0: f32, z1: f32, hw: f32, open: (f32, f32)) {
+        let t = WALL_T;
+        if open.0 > -hw + 1e-3 {
+            self.block(Vec3::new(-hw - t, y0, z0), Vec3::new(open.0, y0 + height, z1), mat, true);
+        }
+        if open.1 < hw - 1e-3 {
+            self.block(Vec3::new(open.1, y0, z0), Vec3::new(hw + t, y0 + height, z1), mat, true);
+        }
+    }
+
     /// Like `wall`, with openings `2 * half` wide.
     #[allow(clippy::too_many_arguments)]
     fn wall_cut(
@@ -1281,16 +1300,24 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     let trim = assets.trim.clone();
     let wood = assets.wood.clone();
 
+    // Ends openly joined to a neighbouring room (see `Door::open`), with
+    // the x range of the opening: there the room stops exactly where the
+    // neighbour starts, instead of reaching under an end wall.
+    let open_s = l.entrance;
+    let open_n = l.doors.iter().find_map(|dr| dr.open);
+    let z_n = if open_n.is_some() { -d } else { -d - t };
+    let z_s = if open_s.is_some() { 0.0 } else { t };
+
     // Floor and ceiling.
     b.block(
-        Vec3::new(-hw - t, -0.1, -d - t),
-        Vec3::new(hw + t, 0.0, t),
+        Vec3::new(-hw - t, -0.1, z_n),
+        Vec3::new(hw + t, 0.0, z_s),
         &assets.floor,
         false,
     );
     b.block(
-        Vec3::new(-hw - t, top, -d - t),
-        Vec3::new(hw + t, top + 0.1, t),
+        Vec3::new(-hw - t, top, z_n),
+        Vec3::new(hw + t, top + 0.1, z_s),
         &assets.ceiling,
         false,
     );
@@ -1299,19 +1326,23 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     let doors = |w: Wall, floor: usize| -> Vec<f32> {
         l.doors
             .iter()
-            .filter(|dr| dr.wall == w && dr.floor == floor)
+            .filter(|dr| dr.wall == w && dr.floor == floor && dr.open.is_none())
             .map(|dr| if w == Wall::North { dr.point.x } else { dr.point.z })
             .collect()
     };
     let no_doors: Vec<f32> = vec![];
-    let entrance: Vec<f32> = if l.has_entrance { vec![0.0] } else { vec![] };
+    let entrance: Vec<f32> = if l.has_corridor() { vec![0.0] } else { vec![] };
+    // Skirting along the side walls stops short of an end wall's own, but
+    // runs right up to an open end.
+    let sk_n = -d + if open_n.is_some() { 0.0 } else { 0.03 };
+    let sk_s = if open_s.is_some() { 0.0 } else { -0.03 };
     let has_stairs = l.has_stairs();
     // Stretches of the west wall that get skirting: not inside the stairwell.
     let (well_n, well_s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
     let west_skirting: Vec<(f32, f32)> = if has_stairs {
-        vec![(-d + 0.03, well_n), (well_s, -0.03)]
+        vec![(sk_n, well_n), (well_s, sk_s)]
     } else {
-        vec![(-d + 0.03, -0.03)]
+        vec![(sk_n, sk_s)]
     };
     for floor in 0..floors {
         let y0 = floor as f32 * FLOOR_H;
@@ -1322,19 +1353,29 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
             doors(Wall::East, floor),
             doors(Wall::West, floor),
         );
-        b.wall(&wall, y0, band, true, true, 0.0, t, -hw - t, hw + t, south);
-        b.wall(&wall, y0, band, true, true, -d - t, -d, -hw - t, hw + t, &north);
+        match open_s {
+            Some(open) => b.end_stubs(&wall, y0, band, 0.0, t, hw, open),
+            None => b.wall(&wall, y0, band, true, true, 0.0, t, -hw - t, hw + t, south),
+        }
+        match open_n {
+            Some(open) => b.end_stubs(&wall, y0, band, -d - t, -d, hw, open),
+            None => b.wall(&wall, y0, band, true, true, -d - t, -d, -hw - t, hw + t, &north),
+        }
         let above = |w: Wall| if floor + 1 < floors { doors(w, floor + 1) } else { vec![] };
         let fl = &assets.floor;
-        b.wall_band(&wall, fl, y0, band, false, hw, hw + t, -d - t, t, &east, &above(Wall::East));
-        b.wall_band(&wall, fl, y0, band, false, -hw - t, -hw, -d - t, t, &west, &above(Wall::West));
+        b.wall_band(&wall, fl, y0, band, false, hw, hw + t, z_n, z_s, &east, &above(Wall::East));
+        b.wall_band(&wall, fl, y0, band, false, -hw - t, -hw, z_n, z_s, &west, &above(Wall::West));
 
         // Skirting boards, interrupted at doorways. The side strips stop
         // short of the corners so they never share faces with the end
         // strips, and the west ones leave out the stairwell.
         let (k, sh) = (0.03, 0.12);
-        b.wall(&trim, y0, sh, false, true, -k, 0.0, -hw, hw, south);
-        b.wall(&trim, y0, sh, false, true, -d, -d + k, -hw, hw, &north);
+        if open_s.is_none() {
+            b.wall(&trim, y0, sh, false, true, -k, 0.0, -hw, hw, south);
+        }
+        if open_n.is_none() {
+            b.wall(&trim, y0, sh, false, true, -d, -d + k, -hw, hw, &north);
+        }
         if let (0, Some(hz)) = (floor, l.hearth_z) {
             // The chimney breast stands on the skirting's stretch of wall.
             let hh = HEARTH_W / 2.0;
@@ -1343,7 +1384,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
                 b.wall(&trim, y0, sh, false, false, hw - k, hw, from, to, &inside);
             }
         } else {
-            b.wall(&trim, y0, sh, false, false, hw - k, hw, -d + k, -k, &east);
+            b.wall(&trim, y0, sh, false, false, hw - k, hw, sk_n, sk_s, &east);
         }
         for &(from, to) in &west_skirting {
             let inside: Vec<f32> = west.iter().copied().filter(|z| *z > from && *z < to).collect();
@@ -1385,7 +1426,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     }
 
     // Entrance corridor back to the parent.
-    if l.has_entrance {
+    if l.has_corridor() {
         // Only the stretch between this room's wall and the parent's wall:
         // the doorway openings themselves are formed by those walls, and
         // overlapping them would cause z-fighting.
@@ -1428,8 +1469,8 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
 
     // Door frames, for subfolders and for the entrance back to the parent
     // (in the south wall, whose inner face is z = 0).
-    let entrance_frame = l.has_entrance.then_some((Vec3::ZERO, Vec3::Z, l.arched));
-    let subfolder_doors = l.doors.iter().filter(|dr| dr.floor < floors);
+    let entrance_frame = l.has_corridor().then_some((Vec3::ZERO, Vec3::Z, l.arched));
+    let subfolder_doors = l.doors.iter().filter(|dr| dr.floor < floors && dr.open.is_none());
     let frames = subfolder_doors.clone().map(|dr| (dr.point, dr.outward, dr.arched)).chain(entrance_frame);
     for (point, outward, arched) in frames {
         let side = Vec3::new(outward.z, 0.0, -outward.x).abs();
@@ -1517,14 +1558,26 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         }
     }
 
-    // Ceiling lamps, roughly one per 10 m of depth, each with a light just
-    // below it.
+    // Ceiling lamps, roughly one per 10 m of depth unless the layout says
+    // otherwise, each with a light just below it. Lights without a lamp
+    // stand for the lamps of openly joined rooms, so the light is even
+    // across the join.
     let lamp_count = ((d / 10.0).ceil() as usize).max(1);
+    let row = l.lamps.unwrap_or(LampRow {
+        x: 0.0,
+        z: -d * 0.5 / lamp_count as f32,
+        step: -d / lamp_count as f32,
+        count: lamp_count,
+        before: 0,
+        after: 0,
+    });
     let mut lights = Vec::new();
-    for i in 0..lamp_count {
-        let z = -d * (i as f32 + 0.5) / lamp_count as f32;
-        b.block(Vec3::new(-0.35, top - 0.08, z - 0.35), Vec3::new(0.35, top, z + 0.35), &assets.lamp, false);
-        lights.push(Vec3::new(0.0, top - 0.4, z));
+    for i in -(row.before as i32)..(row.count + row.after) as i32 {
+        let (x, z) = (row.x, row.z + row.step * i as f32);
+        if (0..row.count as i32).contains(&i) {
+            b.block(Vec3::new(x - 0.35, top - 0.08, z - 0.35), Vec3::new(x + 0.35, top, z + 0.35), &assets.lamp, false);
+        }
+        lights.push(Vec3::new(x, top - 0.4, z));
     }
 
     // Notes about the room itself.
@@ -1690,7 +1743,7 @@ fn spawn_room(
             });
         }
         // Invisible targets in each doorway so the HUD can describe the folder.
-        for dr in l.doors.iter().filter(|dr| dr.floor < floors) {
+        for dr in l.doors.iter().filter(|dr| dr.floor < floors && dr.open.is_none()) {
             let side = Vec3::new(dr.outward.z, 0.0, -dr.outward.x).abs();
             let c = dr.point + dr.outward * (WALL_T / 2.0) + Vec3::Y * DOOR_H / 2.0;
             let half =

@@ -26,7 +26,7 @@
 //! which never has the stairwell.
 //!
 //! The root of a git repository gets one more doorway, the first, to a hall
-//! showing its history (see `gitlog.rs`).
+//! showing its history, which is laid out by `gitlog.rs`.
 
 use std::collections::HashSet;
 use std::f32::consts::FRAC_PI_2;
@@ -241,6 +241,11 @@ pub struct Door {
     /// A round arch instead of a square doorway: the way into a git
     /// repository's history rather than into a folder.
     pub arched: bool,
+    /// Not a doorway at all but an open join (its x range, local): the
+    /// child room starts right where this one ends, with no wall or
+    /// corridor between them, so the two look like one room. `point` is on
+    /// the line where they meet.
+    pub open: Option<(f32, f32)>,
 }
 
 /// One flight of stairs in a multi-floor room's stairwell, rising along z
@@ -373,6 +378,20 @@ pub struct Sign {
     pub max: Vec3,
 }
 
+/// A room's ceiling lamps where they aren't simply spread along its centre
+/// line: `count` of them `step` apart along z, starting at (`x`, `z`).
+/// The row is lit as if it went on by `before` and `after` more lamps at
+/// either end: those of the rooms it is openly joined to.
+#[derive(Clone, Copy, Debug)]
+pub struct LampRow {
+    pub x: f32,
+    pub z: f32,
+    pub step: f32,
+    pub count: usize,
+    pub before: usize,
+    pub after: usize,
+}
+
 /// How a floating label looks: like any other, or one of those that mark
 /// something to do with git.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,9 +428,17 @@ pub struct RoomLayout {
     pub books_not_shown: usize,
     pub rooms_not_shown: usize,
     pub error: Option<String>,
+    /// Not known yet (a git history gallery whose commits git is still
+    /// listing): to be laid out again, not kept or built.
+    pub pending: bool,
     /// Whether the entrance (and its corridor) is a round arch: a git
     /// history hall's.
     pub arched: bool,
+    /// Set if the entrance is an open join with the parent room instead of
+    /// a doorway and corridor (see [`Door::open`]): its x range (local).
+    pub entrance: Option<(f32, f32)>,
+    /// The ceiling lamps, if not the usual ones.
+    pub lamps: Option<LampRow>,
     /// Coloured boxes (room space) that are only looked at: the graph on a
     /// git history hall's floor and its placards.
     pub paint: Vec<(Transform, Color)>,
@@ -420,9 +447,15 @@ pub struct RoomLayout {
 }
 
 impl RoomLayout {
-    /// Interior plus the entrance corridor, in local space, when built with
-    /// `floors` floors.
+    /// Whether a corridor leads from the entrance back to the parent room.
+    pub fn has_corridor(&self) -> bool {
+        self.has_entrance && self.entrance.is_none()
+    }
+
+    /// Interior plus the entrance corridor (of no size if there is none), in
+    /// local space, when built with `floors` floors.
     pub fn walkable_local(&self, floors: usize) -> [(Vec3, Vec3); 2] {
+        let corridor = if self.has_corridor() { CORRIDOR_LEN } else { 0.0 };
         [
             (
                 Vec3::new(-self.width / 2.0, 0.0, -self.depth),
@@ -430,7 +463,7 @@ impl RoomLayout {
             ),
             (
                 Vec3::new(-DOOR_W / 2.0, 0.0, 0.0),
-                Vec3::new(DOOR_W / 2.0, DOOR_H, CORRIDOR_LEN),
+                Vec3::new(DOOR_W / 2.0, DOOR_H, corridor),
             ),
         ]
     }
@@ -492,7 +525,7 @@ impl RoomLayout {
         let hw = self.width / 2.0;
         let d = self.depth;
         let mut out = vec![Surface::flat(Vec2::new(-hw, -d), Vec2::new(hw, 0.0), 0.0)];
-        if self.has_entrance {
+        if self.has_corridor() {
             out.push(Surface::flat(
                 Vec2::new(-DOOR_W / 2.0, 0.0),
                 Vec2::new(DOOR_W / 2.0, CORRIDOR_LEN),
@@ -1009,6 +1042,7 @@ pub fn compute(
         let point = Vec3::new(0.0, 0.0, -depth);
         doors.push(Door {
             arched: gitlog::is_log_room(&n.path),
+            open: None,
             entry: n,
             wall: Wall::North,
             point,
@@ -1031,6 +1065,7 @@ pub fn compute(
         let point = Vec3::new(outward.x * width / 2.0, floor as f32 * FLOOR_H, z);
         doors.push(Door {
             arched: gitlog::is_log_room(&e.path),
+            open: None,
             entry: e,
             wall,
             point,
@@ -1061,7 +1096,10 @@ pub fn compute(
         books_not_shown: not_shown,
         rooms_not_shown,
         error,
+        pending: false,
         arched: false,
+        entrance: None,
+        lamps: None,
         paint: Vec::new(),
         signs: Vec::new(),
         captions: Vec::new(),
