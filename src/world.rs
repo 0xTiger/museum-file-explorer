@@ -33,7 +33,6 @@
 //! are in view.
 
 use std::collections::{HashMap, HashSet};
-use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -82,7 +81,8 @@ const FRAME_W: f32 = 0.14;
 const SLAB_T: f32 = 0.15;
 /// Radius of an arched doorway's round top, which spans the whole doorway.
 const ARCH_R: f32 = DOOR_W / 2.0;
-/// Flat pieces the round of an arch is made of.
+/// Flat pieces the round of an arch is made of (a multiple of four, so
+/// that some meet in the corners of the doorway).
 const ARCH_FACETS: usize = 12;
 /// Labels further away than this are hidden.
 const LABEL_RANGE: f32 = 16.0;
@@ -1104,6 +1104,9 @@ struct Builder {
     corridor: Vec<(Transform, Mat)>,
     /// Whether `block` currently adds to `corridor`.
     in_corridor: bool,
+    /// The round tops of arched doorways, and those in the corridor.
+    arches: Vec<(Arch, Mat)>,
+    corridor_arches: Vec<(Arch, Mat)>,
     solids: Vec<Aabb>,
     labels: Vec<(Vec3, String, LabelStyle)>,
     /// Where the fireplace's light goes, if the room has one.
@@ -1141,37 +1144,17 @@ impl Builder {
 
     /// The round top of an arched doorway at `point` (its centre, on the
     /// floor) leading along `outward`, between `from` and `to` along that
-    /// direction: flat pieces `thick` deep around a half circle, their inner
-    /// faces meeting on it. Thick ones fill the square corners of a doorway
-    /// cut through a wall.
-    fn arch(&mut self, mat: &Mat, point: Vec3, outward: Vec3, from: f32, to: f32, thick: f32) {
-        let step = std::f32::consts::PI / ARCH_FACETS as f32;
-        // Distance from the centre to the middle of a piece's inner face.
-        let inner = ARCH_R * (step / 2.0).cos();
-        // Wide enough to close up with its neighbours at its outer face;
-        // nearer the centre they run into each other.
-        let across = 2.0 * (inner + thick) * (step / 2.0).tan();
-        let centre = point + Vec3::Y * (DOOR_H - ARCH_R) + outward * (from + to) / 2.0;
-        let along_x = outward.x != 0.0;
-        let side = if along_x { Vec3::Z } else { Vec3::X };
-        let target = if self.in_corridor { &mut self.corridor } else { &mut self.meshes };
-        for i in 0..ARCH_FACETS {
-            let angle = (i as f32 + 0.5) * step;
-            let radial = side * angle.cos() + Vec3::Y * angle.sin();
-            // Turned so the piece's own y axis points outwards from the
-            // centre, its length along the doorway.
-            let (rot, size) = if along_x {
-                (Quat::from_rotation_x(FRAC_PI_2 - angle), Vec3::new(to - from, thick, across))
-            } else {
-                (Quat::from_rotation_z(angle - FRAC_PI_2), Vec3::new(across, thick, to - from))
-            };
-            target.push((
-                Transform::from_translation(centre + radial * (inner + thick / 2.0))
-                    .with_rotation(rot)
-                    .with_scale(size),
-                mat.clone(),
-            ));
-        }
+    /// direction.
+    fn arch(&mut self, mat: &Mat, point: Vec3, outward: Vec3, from: f32, to: f32, kind: ArchKind) {
+        let arch = Arch {
+            centre: point + Vec3::Y * (DOOR_H - ARCH_R),
+            outward,
+            from,
+            to,
+            kind,
+        };
+        let target = if self.in_corridor { &mut self.corridor_arches } else { &mut self.arches };
+        target.push((arch, mat.clone()));
     }
 
     /// A beam sloping along z, spanning `x0..x1`: its centre line runs from
@@ -1357,6 +1340,8 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         meshes: Vec::new(),
         corridor: Vec::new(),
         in_corridor: false,
+        arches: Vec::new(),
+        corridor_arches: Vec::new(),
         solids: Vec::new(),
         labels: Vec::new(),
         fire: None,
@@ -1520,7 +1505,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         b.block(Vec3::new(-cw - t, 0.0, z0), Vec3::new(-cw, DOOR_H, z1), &wall, true);
         if l.arched {
             // A vault from one arched doorway to the other.
-            b.arch(&wall, Vec3::ZERO, Vec3::Z, z0, z1, 0.15);
+            b.arch(&wall, Vec3::ZERO, Vec3::Z, z0, z1, ArchKind::Vault);
         }
         b.in_corridor = false;
         let parent = l
@@ -1558,8 +1543,8 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
             // The frame's round top, and the wall filling the doorway's
             // square corners above it (just short of the wall's faces, so
             // as not to lie in them).
-            b.arch(&trim, point, outward, -0.12, 0.0, FRAME_W);
-            b.arch(&wall, point, outward, 0.002, WALL_T - 0.002, 0.42);
+            b.arch(&trim, point, outward, -0.12, 0.0, ArchKind::Frame);
+            b.arch(&wall, point, outward, 0.002, WALL_T - 0.002, ArchKind::Fill);
             continue;
         }
         let c = point + inward + Vec3::Y * (DOOR_H + 0.07);
@@ -1690,6 +1675,8 @@ fn spawn_room(
     let Builder {
         meshes,
         corridor,
+        arches,
+        corridor_arches,
         solids,
         labels,
         fire,
@@ -1760,13 +1747,26 @@ fn spawn_room(
         }
     }
 
-    let mut spawn_meshes = |groups: Groups, slot: u32| {
+    let mut spawn_meshes = |mut groups: Groups, arches: Vec<(Arch, Mat)>, slot: u32| {
+        // Arches go into the mesh of their material's boxes.
+        for (_, mat) in &arches {
+            if !groups.iter().any(|(m, _)| m == mat) {
+                groups.push((mat.clone(), Vec::new()));
+            }
+        }
         commands
             .spawn((ChildOf(root), Transform::default(), Visibility::default()))
             .with_children(|p| {
                 for (mat, boxes) in groups {
+                    let mut buf = MeshBuf::default();
+                    for (tf, color) in &boxes {
+                        buf.push_box(tf, *color);
+                    }
+                    for (arch, _) in arches.iter().filter(|(_, m)| *m == mat) {
+                        buf.push_arch(arch, [1.0; 4]);
+                    }
                     p.spawn((
-                        Mesh3d(mesh_assets.add(boxes_mesh(&boxes))),
+                        Mesh3d(mesh_assets.add(buf.finish())),
                         MeshMaterial3d(mat),
                         MeshTag::new(slot),
                     ));
@@ -1774,8 +1774,8 @@ fn spawn_room(
             })
             .id()
     };
-    let meshes = spawn_meshes(groups, room_slot);
-    let corridor = spawn_meshes(group_by_material(corridor), corridor_slot);
+    let meshes = spawn_meshes(groups, arches, room_slot);
+    let corridor = spawn_meshes(group_by_material(corridor), corridor_arches, corridor_slot);
     // The moving parts of the fire, each an entity of its own (see
     // `animate_fires`).
     commands.entity(meshes).with_children(|p| {
@@ -1939,50 +1939,167 @@ fn group_by_material(
 }
 
 /// One mesh made of boxes, each given as a transform of the unit cube and a
-/// vertex colour. UVs are in metres along each face, offset per box by its
-/// position, so a texture repeats at a fixed size and neighbouring boxes
-/// don't show the same part of it.
+/// vertex colour (see [`MeshBuf::push_box`]).
 fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
-    // Each face: outward normal and two in-plane axes with u x v = normal,
-    // so the corners below wind counter-clockwise seen from outside.
-    const FACES: [(Vec3, Vec3, Vec3); 6] = [
-        (Vec3::X, Vec3::Y, Vec3::Z),
-        (Vec3::NEG_X, Vec3::Z, Vec3::Y),
-        (Vec3::Y, Vec3::Z, Vec3::X),
-        (Vec3::NEG_Y, Vec3::X, Vec3::Z),
-        (Vec3::Z, Vec3::X, Vec3::Y),
-        (Vec3::NEG_Z, Vec3::Y, Vec3::X),
-    ];
-    const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-    let n = boxes.len() * 24;
-    let mut positions = Vec::with_capacity(n);
-    let mut normals = Vec::with_capacity(n);
-    let mut colors = Vec::with_capacity(n);
-    let mut uvs = Vec::with_capacity(n);
-    let mut indices = Vec::with_capacity(boxes.len() * 36);
+    let mut buf = MeshBuf::default();
     for (tf, color) in boxes {
+        buf.push_box(tf, *color);
+    }
+    buf.finish()
+}
+
+/// The round top of an arched doorway: a half circle of radius [`ARCH_R`]
+/// about the line through `centre` along `outward`, between `from` and `to`
+/// along it, in [`ARCH_FACETS`] flat pieces.
+#[derive(Clone, Copy, Debug)]
+struct Arch {
+    centre: Vec3,
+    outward: Vec3,
+    from: f32,
+    to: f32,
+    kind: ArchKind,
+}
+
+/// What is around the half circle of an [`Arch`], which decides the faces
+/// it is given: only those that can be seen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ArchKind {
+    /// A door frame's top, [`FRAME_W`] wide, standing out of a wall at
+    /// `to`: its underside, its upper side, and its face at `from`.
+    Frame,
+    /// The wall in the square corners of a doorway cut through it: its
+    /// underside, and its faces at both ends.
+    Fill,
+    /// A corridor's ceiling, seen from below only.
+    Vault,
+}
+
+/// The vertices of a mesh being put together. UVs are in metres along each
+/// face, offset per piece by its position, so a texture repeats at a fixed
+/// size and neighbouring pieces don't show the same part of it.
+#[derive(Default)]
+struct MeshBuf {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    uvs: Vec<[f32; 2]>,
+    indices: Vec<u32>,
+}
+
+impl MeshBuf {
+    /// Adds a box, given as a transform of the unit cube.
+    fn push_box(&mut self, tf: &Transform, color: [f32; 4]) {
+        // Each face: outward normal and two in-plane axes with u x v =
+        // normal, so the corners below wind counter-clockwise seen from
+        // outside.
+        const FACES: [(Vec3, Vec3, Vec3); 6] = [
+            (Vec3::X, Vec3::Y, Vec3::Z),
+            (Vec3::NEG_X, Vec3::Z, Vec3::Y),
+            (Vec3::Y, Vec3::Z, Vec3::X),
+            (Vec3::NEG_Y, Vec3::X, Vec3::Z),
+            (Vec3::Z, Vec3::X, Vec3::Y),
+            (Vec3::NEG_Z, Vec3::Y, Vec3::X),
+        ];
+        const CORNERS: [(f32, f32); 4] = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
         let half = tf.scale / 2.0;
-        let t = tf.translation;
-        let offset = Vec2::new((t.x * 3.7 + t.z * 5.3).fract(), (t.y * 2.9 + t.z * 1.3).fract());
+        let offset = uv_offset(tf.translation);
         for (normal, u, v) in FACES {
-            let base = positions.len() as u32;
+            let base = self.positions.len() as u32;
             let size = Vec2::new(u.abs().dot(tf.scale), v.abs().dot(tf.scale));
             for (a, b) in CORNERS {
                 let corner = (normal + u * a + v * b) * half;
-                positions.push((tf.translation + tf.rotation * corner).to_array());
-                normals.push((tf.rotation * normal).to_array());
-                colors.push(*color);
-                uvs.push((offset + Vec2::new(a + 1.0, 1.0 - b) / 2.0 * size).to_array());
+                self.positions.push((tf.translation + tf.rotation * corner).to_array());
+                self.normals.push((tf.rotation * normal).to_array());
+                self.colors.push(color);
+                self.uvs.push((offset + Vec2::new(a + 1.0, 1.0 - b) / 2.0 * size).to_array());
             }
-            indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+            self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
         }
     }
-    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
-        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
-        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
-        .with_inserted_indices(Indices::U32(indices))
+
+    /// Adds the faces of an arch that can be seen. The round ones are
+    /// shaded as a curve rather than as the flat pieces they are.
+    fn push_arch(&mut self, arch: &Arch, color: [f32; 4]) {
+        let Arch { centre, outward, from, to, kind } = *arch;
+        let side = Vec3::new(outward.z, 0.0, -outward.x);
+        let step = std::f32::consts::PI / ARCH_FACETS as f32;
+        // Outwards from the centre, at the start of piece `i`.
+        let dir = |i: usize| {
+            let angle = i as f32 * step;
+            side * angle.cos() + Vec3::Y * angle.sin()
+        };
+        // How far out the arch reaches in that direction: a frame is as
+        // wide all round, a fill reaches the square the doorway is cut to.
+        let reach = |d: Vec3| match kind {
+            ArchKind::Fill => ARCH_R / d.dot(side).abs().max(d.y),
+            _ => ARCH_R + FRAME_W,
+        };
+        let offset = uv_offset(centre + outward * from);
+        for i in 0..ARCH_FACETS {
+            let (d0, d1) = (dir(i), dir(i + 1));
+            // A round face `r0`, `r1` out from the centre at the piece's
+            // two ends, running from `from` to `to`.
+            let mut round = |r0: f32, r1: f32, facing: f32| {
+                let (p0, p1) = (centre + d0 * r0, centre + d1 * r1);
+                let (v0, v1) = (i as f32 * step * r0, (i + 1) as f32 * step * r1);
+                self.quad(
+                    [p0 + outward * from, p0 + outward * to, p1 + outward * to, p1 + outward * from],
+                    [d0 * facing, d0 * facing, d1 * facing, d1 * facing],
+                    [(0.0, v0), (to - from, v0), (to - from, v1), (0.0, v1)].map(|uv| offset + Vec2::from(uv)),
+                    color,
+                );
+            };
+            round(ARCH_R, ARCH_R, -1.0);
+            if kind == ArchKind::Frame {
+                round(reach(d0), reach(d1), 1.0);
+            }
+            // The flat faces across the arch, at its ends.
+            let ends: &[(f32, f32)] = match kind {
+                ArchKind::Frame => &[(from, -1.0)],
+                ArchKind::Fill => &[(from, -1.0), (to, 1.0)],
+                ArchKind::Vault => &[],
+            };
+            for &(at, facing) in ends {
+                let radial = [d0 * ARCH_R, d0 * reach(d0), d1 * reach(d1), d1 * ARCH_R];
+                self.quad(
+                    radial.map(|r| centre + r + outward * at),
+                    [outward * facing; 4],
+                    radial.map(|r| offset + Vec2::new(r.dot(side), r.y)),
+                    color,
+                );
+            }
+        }
+    }
+
+    /// Adds a flat four-cornered face, its corners given in order around
+    /// it, wound to be seen from the side its normals point to.
+    fn quad(&mut self, corners: [Vec3; 4], normals: [Vec3; 4], uvs: [Vec2; 4], color: [f32; 4]) {
+        let base = self.positions.len() as u32;
+        for i in 0..4 {
+            self.positions.push(corners[i].to_array());
+            self.normals.push(normals[i].to_array());
+            self.colors.push(color);
+            self.uvs.push(uvs[i].to_array());
+        }
+        // Along the normal of a face whose corners run counter-clockwise.
+        let facing = (corners[2] - corners[0]).cross(corners[3] - corners[1]);
+        let order = if facing.dot(normals.iter().sum()) >= 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
+        self.indices.extend(order.map(|i| base + i));
+    }
+
+    fn finish(self) -> Mesh {
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs)
+            .with_inserted_indices(Indices::U32(self.indices))
+    }
+}
+
+/// Where in a texture a piece at `t` starts.
+fn uv_offset(t: Vec3) -> Vec2 {
+    Vec2::new((t.x * 3.7 + t.z * 5.3).fract(), (t.y * 2.9 + t.z * 1.3).fract())
 }
 
 /// A tongue of flame, in room space: an entity of its own, so it can
@@ -2669,6 +2786,47 @@ mod tests {
         let l = room_with_fireplace(0);
         assert_eq!(l.floors, 1);
         assert_no_z_fighting(&l);
+    }
+
+    /// Arches have only the faces that can be seen, each facing the way
+    /// its normals say, whichever way the doorway leads.
+    #[test]
+    fn arch_faces_point_outwards() {
+        for outward in [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z] {
+            for (kind, faces) in [(ArchKind::Frame, 3), (ArchKind::Fill, 3), (ArchKind::Vault, 1)] {
+                let centre = Vec3::new(1.0, DOOR_H - ARCH_R, -2.0);
+                let arch = Arch { centre, outward, from: -0.1, to: 0.2, kind };
+                let mut buf = MeshBuf::default();
+                buf.push_arch(&arch, [1.0; 4]);
+                assert_eq!(buf.indices.len(), ARCH_FACETS * faces * 6, "{kind:?}");
+                let side = Vec3::new(outward.z, 0.0, -outward.x);
+                let reach = if kind == ArchKind::Fill { ARCH_R } else { ARCH_R + FRAME_W };
+                for p in &buf.positions {
+                    let p = Vec3::from(*p) - centre;
+                    assert!((-0.1001..=0.2001).contains(&p.dot(outward)), "{kind:?} {p}");
+                    assert!(p.dot(side).abs() <= reach + 1e-4 && (-1e-4..=reach + 1e-4).contains(&p.y));
+                    assert!(p.dot(side).hypot(p.y) >= ARCH_R - 1e-4, "{kind:?} {p}");
+                }
+                for tri in buf.indices.chunks(3) {
+                    let [a, b, c] = [0, 1, 2].map(|i| Vec3::from(buf.positions[tri[i] as usize]));
+                    let n = (b - a).cross(c - a);
+                    // The fill's faces come to a point where the half
+                    // circle touches the square.
+                    if n.length() < 1e-6 {
+                        assert_eq!(kind, ArchKind::Fill);
+                        continue;
+                    }
+                    for &i in tri {
+                        let normal = Vec3::from(buf.normals[i as usize]);
+                        assert!((normal.length() - 1.0).abs() < 1e-4);
+                        assert!(n.normalize().dot(normal) > 0.9, "{kind:?} {outward}");
+                    }
+                }
+                // The underside faces the middle of the doorway.
+                let under = Vec3::from(buf.normals[0]);
+                assert!(under.dot(Vec3::from(buf.positions[0]) - centre) < 0.0);
+            }
+        }
     }
 
     fn assert_no_z_fighting(l: &RoomLayout) {
