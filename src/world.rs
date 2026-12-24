@@ -45,6 +45,7 @@ use bevy::render::render_resource::AsBindGroup;
 use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 
+use crate::flagstone;
 use crate::fsread::{self, Device, EntryKind, FsEntry};
 use crate::gitlog;
 use crate::layout::{self, *};
@@ -153,6 +154,7 @@ impl Plugin for WorldPlugin {
                 (
                     (detect_current, refresh_known, stream_rooms, cull_rooms).chain(),
                     cycle_random_hues,
+                    animate_fires,
                 )
                     .in_set(WorldSystems),
             );
@@ -494,10 +496,22 @@ struct Assets3d {
     wood: Mat,
     trim: Mat,
     lamp: Mat,
-    /// Fireplace: its masonry, the sooty inside of the firebox, and flames.
+    /// Fireplace: its flagstone masonry, the sooty inside of the firebox,
+    /// the fire dogs, the logs' bark and cut ends, the embers under them,
+    /// the flames (`fire`, and their brighter heart) and the smoke.
     stone: Mat,
     soot: Mat,
+    iron: Mat,
+    bark: Mat,
+    end_grain: Mat,
+    ember: Mat,
     fire: Mat,
+    fire_core: Mat,
+    smoke: Mat,
+    /// A tongue of flame one metre high and wide, standing on the origin,
+    /// and a puff of smoke one metre across.
+    tongue: Handle<Mesh>,
+    puff: Handle<Mesh>,
     /// The open README on its plinth: its pages and its cover.
     paper: Mat,
     leather: Mat,
@@ -540,6 +554,7 @@ fn setup_assets(
     mut materials: ResMut<Assets<RoomMaterial>>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
     mut images: ResMut<Assets<Image>>,
+    mut meshes: ResMut<Assets<Mesh>>,
 ) {
     let data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
     let buffer = buffers.add(ShaderBuffer::from(data.clone()));
@@ -567,9 +582,17 @@ fn setup_assets(
         wood: mat(Color::srgb(0.25, 0.15, 0.08), 0.6),
         trim: mat(Color::srgb(0.18, 0.10, 0.05), 0.6),
         lamp: Handle::default(),
-        stone: mat(Color::srgb(0.47, 0.44, 0.41), 0.9),
+        stone: Handle::default(),
         soot: mat(Color::srgb(0.05, 0.04, 0.04), 1.0),
+        iron: mat(Color::srgb(0.10, 0.10, 0.11), 0.5),
+        bark: mat(Color::srgb(0.17, 0.11, 0.07), 0.95),
+        end_grain: mat(Color::srgb(0.60, 0.45, 0.28), 0.9),
+        ember: Handle::default(),
         fire: Handle::default(),
+        fire_core: Handle::default(),
+        smoke: Handle::default(),
+        tongue: meshes.add(tongue_mesh()),
+        puff: meshes.add(boxes_mesh(&[(Transform::IDENTITY, [1.0; 4])])),
         paper: mat(Color::srgb(0.93, 0.89, 0.78), 0.9),
         leather: mat(Color::srgb(0.33, 0.07, 0.06), 0.55),
         book: mat(Color::WHITE, 0.85),
@@ -589,9 +612,34 @@ fn setup_assets(
             emissive: LinearRgba::rgb(6.0, 4.5, 2.5),
             ..default()
         }),
+        stone: add(StandardMaterial {
+            base_color_texture: Some(images.add(flagstone::texture())),
+            perceptual_roughness: 0.9,
+            // Mesh UVs are in metres.
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(1.0 / flagstone::TILE_METRES)),
+            ..default()
+        }),
+        // What glows is black but for its glow, so the fire's own light
+        // (which is out in front of it) doesn't wash its colour out.
+        ember: add(StandardMaterial {
+            base_color: Color::BLACK,
+            emissive: LinearRgba::rgb(1.3, 0.2, 0.02),
+            ..default()
+        }),
         fire: add(StandardMaterial {
-            base_color: Color::srgb(1.0, 0.55, 0.15),
-            emissive: LinearRgba::rgb(9.0, 3.2, 0.6),
+            base_color: Color::BLACK,
+            emissive: LinearRgba::rgb(2.3, 0.45, 0.025),
+            ..default()
+        }),
+        fire_core: add(StandardMaterial {
+            base_color: Color::BLACK,
+            emissive: LinearRgba::rgb(4.2, 2.1, 0.3),
+            ..default()
+        }),
+        smoke: add(StandardMaterial {
+            base_color: Color::srgba(0.24, 0.23, 0.23, 0.3),
+            perceptual_roughness: 1.0,
+            alpha_mode: AlphaMode::Blend,
             ..default()
         }),
         ..assets
@@ -1060,6 +1108,10 @@ struct Builder {
     labels: Vec<(Vec3, String, LabelStyle)>,
     /// Where the fireplace's light goes, if the room has one.
     fire: Option<Vec3>,
+    /// The fire's tongues of flame, and where its smoke rises from.
+    flames: Vec<Flame>,
+    licks: Option<Vec3>,
+    smoke: Option<Smoke>,
 }
 
 impl Builder {
@@ -1308,6 +1360,9 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         solids: Vec::new(),
         labels: Vec::new(),
         fire: None,
+        flames: Vec::new(),
+        licks: None,
+        smoke: None,
     };
     let hw = l.width / 2.0;
     let d = l.depth;
@@ -1638,6 +1693,9 @@ fn spawn_room(
         solids,
         labels,
         fire,
+        flames,
+        licks,
+        smoke,
         ..
     } = b;
     let root = commands
@@ -1718,6 +1776,46 @@ fn spawn_room(
     };
     let meshes = spawn_meshes(groups, room_slot);
     let corridor = spawn_meshes(group_by_material(corridor), corridor_slot);
+    // The moving parts of the fire, each an entity of its own (see
+    // `animate_fires`).
+    commands.entity(meshes).with_children(|p| {
+        for flame in flames {
+            let mat = if flame.core { &assets.fire_core } else { &assets.fire };
+            p.spawn((
+                Mesh3d(assets.tongue.clone()),
+                MeshMaterial3d(mat.clone()),
+                MeshTag::new(room_slot),
+                Transform::from_translation(flame.base),
+                flame,
+            ));
+        }
+        for index in 0..licks.map_or(0, |_| LICKS) {
+            // Some of the brighter kind among them.
+            let mat = if index % 3 == 0 { &assets.fire_core } else { &assets.fire };
+            p.spawn((
+                Mesh3d(assets.tongue.clone()),
+                MeshMaterial3d(mat.clone()),
+                MeshTag::new(room_slot),
+                Transform::from_scale(Vec3::ZERO),
+                Lick {
+                    from: licks.unwrap(),
+                    index,
+                },
+            ));
+        }
+        for i in 0..smoke.map_or(0, |_| SMOKE_PUFFS) {
+            p.spawn((
+                Mesh3d(assets.puff.clone()),
+                MeshMaterial3d(assets.smoke.clone()),
+                MeshTag::new(room_slot),
+                Transform::from_scale(Vec3::ZERO),
+                SmokePuff {
+                    smoke: smoke.unwrap(),
+                    index: i,
+                },
+            ));
+        }
+    });
     let row = |v: Vec3, w: f32| [v.x, v.y, v.z, w];
     let lamps = match lights[..] {
         [] => [[0.0; 4]; 2],
@@ -1887,15 +1985,152 @@ fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
         .with_inserted_indices(Indices::U32(indices))
 }
 
-/// A fireplace against the east wall (`x = hw`), centred on `hz`: a stone
-/// chimney breast up to `breast_top` with a firebox holding a fire, a
-/// mantel shelf, and a hearthstone in front.
+/// A tongue of flame, in room space: an entity of its own, so it can
+/// move (see `animate_fires`).
+#[derive(Component, Clone, Copy)]
+struct Flame {
+    /// Where it stands.
+    base: Vec3,
+    width: f32,
+    height: f32,
+    /// One of the brighter, shorter flames at the heart of the fire.
+    core: bool,
+}
+
+/// One of the `LICKS` licks of flame that keep climbing out of a fire and
+/// dwindling away above it, each time from somewhere else.
+#[derive(Component)]
+struct Lick {
+    /// The middle of the fire, at the foot of its flames, in room space.
+    from: Vec3,
+    index: usize,
+}
+
+/// Licks of flame climbing out of each fire (not all at any one moment).
+const LICKS: usize = 18;
+
+/// Smoke rising from a fire, in room space.
+#[derive(Clone, Copy)]
+struct Smoke {
+    /// Where the puffs appear: the middle of a strip `spread` wide (along
+    /// z).
+    from: Vec3,
+    spread: f32,
+    /// How far they rise before they are gone (up the chimney).
+    rise: f32,
+}
+
+/// One of the `SMOKE_PUFFS` puffs of a fire's smoke.
+#[derive(Component)]
+struct SmokePuff {
+    smoke: Smoke,
+    index: usize,
+}
+
+/// Puffs of smoke in the air over each fire.
+const SMOKE_PUFFS: usize = 9;
+/// Seconds a puff takes to rise up the chimney.
+const SMOKE_SECS: f32 = 3.6;
+
+/// The mesh of a tongue of flame (see `Assets3d::tongue`): square pieces
+/// set cornerwise, narrowing to a tip.
+fn tongue_mesh() -> Mesh {
+    // Each piece: from and to which height, and its width.
+    const PIECES: [(f32, f32, f32); 9] = [
+        (0.0, 0.1, 0.7),
+        (0.1, 0.22, 0.92),
+        (0.22, 0.36, 1.0),
+        (0.36, 0.5, 0.88),
+        (0.5, 0.62, 0.72),
+        (0.62, 0.73, 0.55),
+        (0.73, 0.83, 0.39),
+        (0.83, 0.92, 0.24),
+        (0.92, 1.0, 0.1),
+    ];
+    let boxes = PIECES.map(|(y0, y1, w)| {
+        // The width is across the corners.
+        let side = w / std::f32::consts::SQRT_2;
+        let tf = Transform::from_xyz(0.0, (y0 + y1) / 2.0, 0.0)
+            .with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_4))
+            .with_scale(Vec3::new(side, y1 - y0, side));
+        (tf, [1.0; 4])
+    });
+    boxes_mesh(&boxes)
+}
+
+/// Makes licks of flame climb out of the fires, and the smoke rise.
+fn animate_fires(
+    time: Res<Time>,
+    mut flames: Query<(&Flame, &mut Transform), (Without<Lick>, Without<SmokePuff>)>,
+    mut licks: Query<(&Lick, &mut Transform), (Without<Flame>, Without<SmokePuff>)>,
+    mut puffs: Query<(&SmokePuff, &mut Transform), (Without<Flame>, Without<Lick>)>,
+) {
+    let t = time.elapsed_secs();
+    for (flame, mut tf) in &mut flames {
+        // Out of step with its neighbours. The tongues hardly move: they
+        // lean and swell a very little, slowly.
+        let ph = flame.base.z * 9.1 + flame.base.x * 5.3;
+        tf.rotation = Quat::from_rotation_x(0.018 * (t * 0.9 + ph).sin() + 0.008 * (t * 1.9 + ph * 2.3).sin())
+            * Quat::from_rotation_z(0.01 * (t * 1.3 + ph * 1.3).sin());
+        let swell = 1.0 + 0.035 * (t * 1.5 + ph).sin() + 0.02 * (t * 2.6 + ph * 1.7).sin();
+        tf.scale = Vec3::new(flame.width, flame.height * swell, flame.width);
+    }
+    for (lick, mut tf) in &mut licks {
+        let i = lick.index as i32;
+        // A number in 0..1 of the lick's own, or of one of its climbs.
+        let of = |climb: i32, salt: u32| flagstone::hash(i, climb, salt);
+        // Each lick climbs again and again at its own pace, each time
+        // somewhere else, to a different height, and after a different
+        // pause.
+        let turn = t / (1.3 + 1.1 * of(-1, 1)) + of(-1, 2) + lick.from.z * 3.1 + lick.from.x * 1.7;
+        let climb = turn.floor() as i32;
+        let age = (turn - turn.floor()) / (0.5 + 0.5 * of(climb, 3));
+        if age >= 1.0 {
+            tf.scale = Vec3::ZERO;
+            continue;
+        }
+        let z = (of(climb, 4) - 0.5) * 0.86;
+        let x = (of(climb, 5) - 0.5) * 0.12;
+        // The fire is highest in the middle: there the licks start from
+        // anywhere inside it, and climb furthest.
+        let middle = 1.0 - z.abs() / 0.5;
+        let start = of(climb, 6) * 0.5 * middle;
+        let rise = (0.5 + 0.5 * of(climb, 7)) * (0.45 + 0.55 * middle);
+        let drift = 0.04 * (t * 1.1 + i as f32 * 2.4).sin() * age;
+        tf.translation = lick.from + Vec3::new(x, start + rise * age, z + drift);
+        // It swells out of nothing, then thins away as it climbs.
+        let width = (0.07 + 0.08 * of(climb, 8)) * (age * 5.0).min(1.0) * (1.0 - age).powf(0.7);
+        let height = (0.17 + 0.15 * of(climb, 9)) * (0.6 + 0.7 * age) * (1.0 - age * age);
+        tf.scale = Vec3::new(width, height, width);
+        tf.rotation = Quat::from_rotation_x(0.12 * (t * 1.7 + i as f32).sin() * age);
+    }
+    for (puff, mut tf) in &mut puffs {
+        let Smoke { from, spread, rise } = puff.smoke;
+        let i = puff.index as f32;
+        let ph = from.z * 3.1 + from.x * 1.7;
+        // How far through its rise the puff is; each starts at its own
+        // moment and place.
+        let age = (t / SMOKE_SECS + i / SMOKE_PUFFS as f32 + ph).rem_euclid(1.0);
+        let side = ((i * 0.618 + ph).rem_euclid(1.0) - 0.5) * spread;
+        let drift = 0.05 * (t * 1.3 + i * 2.4).sin() * (0.3 + age);
+        tf.translation = from + Vec3::new(0.04 * (t * 0.9 + i * 1.9).sin() * age, age * rise, side * (1.0 - 0.4 * age) + drift);
+        // It swells as it rises, appearing out of nothing.
+        tf.scale = Vec3::splat((0.05 + 0.15 * age) * (age * 8.0).min(1.0));
+        tf.rotation = Quat::from_rotation_y(t * 0.7 + i * 1.3) * Quat::from_rotation_x(t * 0.5 + i * 2.1);
+    }
+}
+
+/// A fireplace against the east wall (`x = hw`), centred on `hz`: a
+/// flagstone chimney breast up to `breast_top` with a firebox holding a log
+/// fire, a mantel shelf around it, and a raised hearthstone in front.
 fn build_fireplace(b: &mut Builder, assets: &Assets3d, hw: f32, hz: f32, breast_top: f32) {
-    let (stone, soot, fire, trim) = (&assets.stone, &assets.soot, &assets.fire, &assets.trim);
+    let (stone, soot, trim) = (&assets.stone, &assets.soot, &assets.trim);
     let hh = HEARTH_W / 2.0;
     let front = hw - HEARTH_D;
-    // Firebox opening: half width, height, and the depth of its back wall.
-    let (oh, open_h, back) = (0.8, 1.3, hw - 0.15);
+    // Firebox opening: half width, height of its top, and the depth of its
+    // back wall. Its floor is level with the hearthstone.
+    let (oh, open_h, back) = (0.8, 1.4, hw - 0.15);
+    let base = HEARTH_STEP;
 
     // Chimney breast: jambs either side of the opening and the breast above.
     b.block(Vec3::new(front, 0.0, hz - hh), Vec3::new(hw, open_h, hz - oh), stone, false);
@@ -1903,36 +2138,112 @@ fn build_fireplace(b: &mut Builder, assets: &Assets3d, hw: f32, hz: f32, breast_
     b.block(Vec3::new(front, open_h, hz - hh), Vec3::new(hw, breast_top, hz + hh), stone, false);
     // Inside of the firebox.
     b.block(Vec3::new(back, 0.0, hz - oh), Vec3::new(hw, open_h, hz + oh), soot, false);
-    b.block(Vec3::new(front, 0.0, hz - oh), Vec3::new(back, 0.03, hz + oh), soot, false);
+    b.block(Vec3::new(front, 0.0, hz - oh), Vec3::new(back, base, hz + oh), soot, false);
     // The whole breast is solid: no walking into the fire.
     b.solids.push(b.place.aabb(Vec3::new(front, 0.0, hz - hh), Vec3::new(hw, breast_top, hz + hh)));
 
-    // Hearthstone, and the mantel shelf, a little wider than the breast.
+    // Hearthstone, a step to stand on (see `RoomLayout::surfaces_local`).
+    let inset = HEARTH_STONE_INSET;
     b.block(
-        Vec3::new(front - HEARTH_STONE, 0.0, hz - hh + 0.3),
-        Vec3::new(front, 0.05, hz + hh - 0.3),
+        Vec3::new(front - HEARTH_STONE, 0.0, hz - hh + inset),
+        Vec3::new(front, base, hz + hh - inset),
         stone,
         false,
     );
+    // The mantel shelf, which runs round the sides of the breast to the
+    // wall.
+    let (m0, m1, over, side) = (1.6, 1.71, 0.25, 0.2);
     b.block(
-        Vec3::new(front - 0.25, 1.6, hz - hh - 0.18),
-        Vec3::new(front, 1.71, hz + hh + 0.18),
+        Vec3::new(front - over, m0, hz - hh - side),
+        Vec3::new(front, m1, hz + hh + side),
         trim,
         false,
     );
+    for (z0, z1) in [(hz - hh - side, hz - hh), (hz + hh, hz + hh + side)] {
+        b.block(Vec3::new(front, m0, z0), Vec3::new(hw, m1, z1), trim, false);
+    }
 
-    // Two logs and some flames.
-    let wood = &assets.wood;
-    b.block(Vec3::new(back - 0.4, 0.03, hz - 0.55), Vec3::new(back - 0.22, 0.2, hz + 0.5), wood, false);
-    b.block(Vec3::new(back - 0.19, 0.03, hz - 0.48), Vec3::new(back - 0.03, 0.18, hz + 0.57), wood, false);
-    for (dz, h, w) in [(-0.34, 0.4, 0.15), (-0.08, 0.63, 0.2), (0.19, 0.5, 0.17), (0.41, 0.3, 0.12)] {
+    // The fire, in the middle of the firebox's floor.
+    let cx = back - 0.27;
+    // A pair of fire dogs: a bar from an upright with a knob at the front
+    // to a foot at the back, for the logs to lie across.
+    let iron = &assets.iron;
+    let bar = base + 0.1;
+    for dz in [-0.36, 0.36] {
+        let z = hz + dz;
+        let (x0, x1) = (cx - 0.25, back - 0.03);
+        b.block(Vec3::new(x0, bar, z - 0.015), Vec3::new(x1, bar + 0.03, z + 0.015), iron, false);
+        b.block(Vec3::new(x1 - 0.04, base, z - 0.02), Vec3::new(x1, bar, z + 0.02), iron, false);
+        b.block(Vec3::new(x0 - 0.04, base, z - 0.02), Vec3::new(x0, base + 0.36, z + 0.02), iron, false);
         b.block(
-            Vec3::new(back - 0.33, 0.16, hz + dz - w / 2.0),
-            Vec3::new(back - 0.12, 0.16 + h, hz + dz + w / 2.0),
-            fire,
+            Vec3::new(x0 - 0.055, base + 0.36, z - 0.035),
+            Vec3::new(x0 + 0.015, base + 0.43, z + 0.035),
+            iron,
             false,
         );
     }
+    // Embers heaped under the logs.
+    let ember = &assets.ember;
+    b.block(Vec3::new(cx - 0.2, base, hz - 0.33), Vec3::new(cx + 0.19, base + 0.04, hz + 0.31), ember, false);
+    b.block(Vec3::new(cx - 0.12, base + 0.04, hz - 0.2), Vec3::new(cx + 0.11, base + 0.075, hz + 0.22), ember, false);
+
+    // Split logs piled across the fire dogs: two below and two on top of
+    // them, none quite straight. Each as `(x, y, z)` of its middle (y above
+    // the bars), length, thickness, and how it is turned and tipped.
+    let on = bar + 0.03;
+    for (at, len, thick, yaw, tip) in [
+        (Vec3::new(cx - 0.12, 0.075, 0.02), 1.02, 0.15, 0.05, 0.0),
+        (Vec3::new(cx + 0.11, 0.07, -0.03), 0.94, 0.14, -0.07, 0.0),
+        (Vec3::new(cx + 0.0, 0.185, -0.05), 0.8, 0.13, 0.16, 0.03),
+        (Vec3::new(cx - 0.05, 0.29, 0.1), 0.56, 0.1, -0.3, -0.09),
+    ] {
+        let turn = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(tip);
+        let centre = Vec3::new(at.x, on + at.y, hz + at.z);
+        // Two square beams, one set cornerwise on the other, make an
+        // eight-sided log; a paler one inside them shows at the cut ends.
+        for corner in [0.0, std::f32::consts::FRAC_PI_4] {
+            let rot = turn * Quat::from_rotation_z(corner + 0.2);
+            let side = thick * 0.88;
+            // The paler one is only needed once.
+            let cut = (corner == 0.0).then_some((&assets.end_grain, side * 0.86, len + 0.01));
+            for (mat, side, len) in [(&assets.bark, side, len)].into_iter().chain(cut) {
+                b.meshes.push((
+                    Transform::from_translation(centre)
+                        .with_rotation(rot)
+                        .with_scale(Vec3::new(side, side, len)),
+                    mat.clone(),
+                ));
+            }
+        }
+    }
+
+    // Flames licking up between the logs: tall ones behind, and a brighter,
+    // shorter heart in front of them. Each as its z, height and width.
+    let tall = [
+        (-0.42, 0.3, 0.16),
+        (-0.28, 0.52, 0.24),
+        (-0.1, 0.76, 0.3),
+        (0.09, 0.64, 0.28),
+        (0.27, 0.47, 0.23),
+        (0.41, 0.27, 0.15),
+    ];
+    let heart = [(-0.21, 0.36, 0.17), (-0.03, 0.5, 0.2), (0.16, 0.4, 0.18)];
+    for (row, x, y, core) in [(&tall[..], cx + 0.03, base + 0.1, false), (&heart[..], cx - 0.05, base + 0.14, true)] {
+        b.flames.extend(row.iter().map(|&(dz, height, width)| Flame {
+            base: Vec3::new(x, y, hz + dz),
+            width,
+            height,
+            core,
+        }));
+    }
+    b.licks = Some(Vec3::new(cx, base + 0.14, hz));
+    // The smoke is gone from sight once it is up behind the breast.
+    let from = Vec3::new(cx + 0.03, base + 0.6, hz);
+    b.smoke = Some(Smoke {
+        from,
+        spread: 0.5,
+        rise: open_h + 0.2 - from.y,
+    });
     b.fire = Some(Vec3::new(front - 0.4, 0.9, hz));
 }
 
@@ -2165,7 +2476,15 @@ mod tests {
             lamp: Handle::default(),
             stone: Handle::default(),
             soot: Handle::default(),
+            iron: Handle::default(),
+            bark: Handle::default(),
+            end_grain: Handle::default(),
+            ember: Handle::default(),
             fire: Handle::default(),
+            fire_core: Handle::default(),
+            smoke: Handle::default(),
+            tongue: Handle::default(),
+            puff: Handle::default(),
             paper: Handle::default(),
             leather: Handle::default(),
             book: Handle::default(),

@@ -179,8 +179,14 @@ fn to_srgb8(c: f32) -> u8 {
 
 /// The circuit-board texture, repeating, with its mip chain.
 pub fn texture() -> Image {
-    let mut level = draw_board();
-    let mut side = SIZE;
+    // Books are mostly seen at a slant along the shelf.
+    mipped_texture(draw_board(), SIZE, 8)
+}
+
+/// A repeating texture of `side` x `side` linear-colour pixels (`side` a
+/// power of two), with its full mip chain and anisotropic filtering.
+pub fn mipped_texture(mut level: Vec<[f32; 3]>, size: usize, anisotropy: u16) -> Image {
+    let mut side = size;
     let mut data = Vec::new();
     let mut mips = 0;
     loop {
@@ -212,8 +218,8 @@ pub fn texture() -> Image {
 
     let mut image = Image::new_uninit(
         Extent3d {
-            width: SIZE as u32,
-            height: SIZE as u32,
+            width: size as u32,
+            height: size as u32,
             depth_or_array_layers: 1,
         },
         TextureDimension::D2,
@@ -230,8 +236,7 @@ pub fn texture() -> Image {
         mipmap_filter: ImageFilterMode::Linear,
         ..default()
     };
-    // Books are mostly seen at a slant along the shelf.
-    sampler.set_anisotropic_filter(8);
+    sampler.set_anisotropic_filter(anisotropy);
     image.sampler = ImageSampler::Descriptor(sampler);
     image
 }

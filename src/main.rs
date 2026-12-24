@@ -14,6 +14,7 @@
 
 mod audioview;
 mod debug;
+mod flagstone;
 mod fsread;
 mod gitlog;
 mod hud;

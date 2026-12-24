@@ -102,6 +102,11 @@ pub const HEARTH_W: f32 = 3.0;
 pub const HEARTH_D: f32 = 0.7;
 /// How far the hearthstone reaches into the room in front of the breast.
 pub const HEARTH_STONE: f32 = 0.6;
+/// How far the hearthstone stops short of the breast's sides.
+pub const HEARTH_STONE_INSET: f32 = 0.3;
+/// Height of the hearthstone, a step up from the floor, and of the floor
+/// of the firebox behind it.
+pub const HEARTH_STEP: f32 = 0.2;
 /// Wall kept free of bookcases on either side of the fireplace's centre
 /// (the mantel is a little wider than the breast).
 const HEARTH_CUT: f32 = HEARTH_W / 2.0 + 0.3;
@@ -530,6 +535,16 @@ impl RoomLayout {
                 Vec2::new(-DOOR_W / 2.0, 0.0),
                 Vec2::new(DOOR_W / 2.0, CORRIDOR_LEN),
                 0.0,
+            ));
+        }
+        if let Some(hz) = self.hearth_z {
+            // The hearthstone is a step to stand on.
+            let half = HEARTH_W / 2.0 - HEARTH_STONE_INSET;
+            let front = hw - HEARTH_D;
+            out.push(Surface::flat(
+                Vec2::new(front - HEARTH_STONE, hz - half),
+                Vec2::new(front, hz + half),
+                HEARTH_STEP,
             ));
         }
         let floors = floors.min(self.floors);
