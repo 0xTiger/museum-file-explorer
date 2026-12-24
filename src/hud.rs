@@ -11,8 +11,6 @@ use crate::markdown::{self, Content, Span};
 use crate::player::{LookTarget, Player, Preview};
 use crate::world::{Explorer, InteractKind, Interactable, VisibleRooms, WorldLabel};
 
-/// Labels further away than this are hidden.
-const LABEL_RANGE: f32 = 16.0;
 /// Labels of other rooms are only shown this close (they'd show through walls).
 const OTHER_ROOM_LABEL_RANGE: f32 = 5.0;
 
@@ -74,7 +72,7 @@ const CONTROLS: &[&str] = &[
     "Shift: run",
     "Walk through doorways to enter folders",
     "Backspace: back to parent room",
-    "E / Click: read book",
+    "E / Click: read book or commit",
     "Q: close book",
     "PgUp / PgDn: scroll book",
     "Space: pause / resume audio",
@@ -530,9 +528,9 @@ fn update_labels(
         let to_label = label.anchor - cam_pos;
         let dist = to_label.length();
         let range = if label.room == explorer.current {
-            LABEL_RANGE
+            label.range
         } else {
-            OTHER_ROOM_LABEL_RANGE
+            label.range.min(OTHER_ROOM_LABEL_RANGE)
         };
         let in_front = to_label.dot(forward) > 0.1;
         let screen = camera.world_to_viewport(cam_tf, label.anchor).ok();
@@ -556,7 +554,7 @@ fn update_labels(
                     transform.translation = translation;
                 }
                 let alpha = (1.0 - (dist - range * 0.6) / (range * 0.4)).clamp(0.0, 1.0);
-                let new_color = Color::srgba(1.0, 1.0, 1.0, alpha);
+                let new_color = label.color.with_alpha(alpha);
                 if color.0 != new_color {
                     color.0 = new_color;
                 }
@@ -575,17 +573,22 @@ fn update_path_text(explorer: Res<Explorer>, mut text: Single<&mut Text, With<Pa
     }
     let mut s = format!("Room: {}\n", explorer.current.display());
     if let Some(l) = explorer.cached_layout(&explorer.current) {
-        s += &format!(
-            "{} books, {} bookcase folders, {} doorways",
-            l.books.len() + l.readme.is_some() as usize,
-            l.shelf_dirs,
-            l.doors.len()
-        );
+        if l.signs.is_empty() {
+            s += &format!(
+                "{} books, {} bookcase folders, {} doorways",
+                l.books.len() + l.readme.is_some() as usize,
+                l.shelf_dirs,
+                l.doors.len()
+            );
+        } else {
+            s += &format!("{} commits", l.signs.len());
+        }
         if l.floors > 1 {
             s += &format!(", {} floors", l.floors);
         }
     }
-    if !explorer.show_hidden {
+    let has_files = explorer.cached_layout(&explorer.current).is_none_or(|l| l.signs.is_empty());
+    if !explorer.show_hidden && has_files {
         s += "  (hidden files not shown)";
     }
     if text.0 != s {
@@ -619,6 +622,7 @@ fn update_target_text(
         (false, false) => "",
     };
     let s = match (item.kind, e.kind) {
+        (InteractKind::Commit, _) => format!("{}\n[E] git show --stat", e.name),
         (_, EntryKind::File) => format!(
             "{}{link}\n{} - modified {}{ro}\n[E] read",
             e.name,

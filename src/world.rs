@@ -31,6 +31,7 @@
 //! are in view.
 
 use std::collections::{HashMap, HashSet};
+use std::f32::consts::FRAC_PI_2;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -43,6 +44,7 @@ use bevy::render::storage::ShaderBuffer;
 use bevy::shader::ShaderRef;
 
 use crate::fsread::{self, Device, EntryKind, FsEntry};
+use crate::gitlog;
 use crate::layout::{self, *};
 use crate::pcb;
 use crate::player::{EYE_HEIGHT, Player};
@@ -71,6 +73,12 @@ const ENTRY_NOTE_Z: f32 = 1.5;
 const FRAME_W: f32 = 0.14;
 /// Thickness of the gallery floors.
 const SLAB_T: f32 = 0.15;
+/// Radius of an arched doorway's round top, which spans the whole doorway.
+const ARCH_R: f32 = DOOR_W / 2.0;
+/// Flat pieces the round of an arch is made of.
+const ARCH_FACETS: usize = 12;
+/// Labels further away than this are hidden.
+const LABEL_RANGE: f32 = 16.0;
 /// Most edges of a window outline passed to the shader; longer outlines
 /// lose their shortest edges, which only makes the window larger.
 const MAX_EDGES: usize = 11;
@@ -137,7 +145,7 @@ impl Plugin for WorldPlugin {
             .add_systems(
                 Update,
                 (
-                    (detect_current, refresh_known, stream_rooms, cull_rooms).chain(),
+                    (late_git_logs, detect_current, refresh_known, stream_rooms, cull_rooms).chain(),
                     cycle_random_hues,
                 )
                     .in_set(WorldSystems),
@@ -357,8 +365,15 @@ impl Explorer {
         self.reload();
     }
 
-    /// Forgets cached listings and rebuilds all geometry in place.
+    /// Forgets cached listings and git histories and rebuilds all geometry
+    /// in place.
     pub fn reload(&mut self) {
+        gitlog::forget();
+        self.rebuild();
+    }
+
+    /// Lays all rooms out again and rebuilds their geometry in place.
+    fn rebuild(&mut self) {
         self.layouts.clear();
         self.despawn_all = true;
     }
@@ -441,6 +456,9 @@ pub struct Interactable {
 pub enum InteractKind {
     Book,
     Doorway,
+    /// A commit's placard in a git history hall; its entry's name is what
+    /// the HUD says about it, its path what `gitlog::show` reads it by.
+    Commit,
 }
 
 /// A screen-space label that follows a point in the world.
@@ -448,6 +466,10 @@ pub enum InteractKind {
 pub struct WorldLabel {
     pub anchor: Vec3,
     pub room: PathBuf,
+    /// Colour of its text, which fades with distance.
+    pub color: Color,
+    /// Hidden further away than this.
+    pub range: f32,
 }
 
 #[derive(Resource)]
@@ -567,6 +589,14 @@ fn setup_assets(
         ..default()
     });
     commands.insert_resource(ClearColor(Color::srgb(0.02, 0.02, 0.03)));
+}
+
+/// A repository's history that took too long to list arrived after its root
+/// was laid out without the doorway to it: lay the rooms out again.
+fn late_git_logs(mut explorer: ResMut<Explorer>) {
+    if !gitlog::arrived().is_empty() {
+        explorer.rebuild();
+    }
 }
 
 fn room_walkable(l: &RoomLayout, place: Place, floors: usize) -> [Aabb; 2] {
@@ -1008,7 +1038,7 @@ struct Builder {
     /// Whether `block` currently adds to `corridor`.
     in_corridor: bool,
     solids: Vec<Aabb>,
-    labels: Vec<(Vec3, String)>,
+    labels: Vec<(Vec3, String, LabelStyle)>,
     /// Where the fireplace's light goes, if the room has one.
     fire: Option<Vec3>,
 }
@@ -1031,7 +1061,46 @@ impl Builder {
     }
 
     fn label(&mut self, local: Vec3, text: String) {
-        self.labels.push((self.place.apply(local), text));
+        self.label_styled(local, text, LabelStyle::Plain);
+    }
+
+    fn label_styled(&mut self, local: Vec3, text: String, style: LabelStyle) {
+        self.labels.push((self.place.apply(local), text, style));
+    }
+
+    /// The round top of an arched doorway at `point` (its centre, on the
+    /// floor) leading along `outward`, between `from` and `to` along that
+    /// direction: flat pieces `thick` deep around a half circle, their inner
+    /// faces meeting on it. Thick ones fill the square corners of a doorway
+    /// cut through a wall.
+    fn arch(&mut self, mat: &Mat, point: Vec3, outward: Vec3, from: f32, to: f32, thick: f32) {
+        let step = std::f32::consts::PI / ARCH_FACETS as f32;
+        // Distance from the centre to the middle of a piece's inner face.
+        let inner = ARCH_R * (step / 2.0).cos();
+        // Wide enough to close up with its neighbours at its outer face;
+        // nearer the centre they run into each other.
+        let across = 2.0 * (inner + thick) * (step / 2.0).tan();
+        let centre = point + Vec3::Y * (DOOR_H - ARCH_R) + outward * (from + to) / 2.0;
+        let along_x = outward.x != 0.0;
+        let side = if along_x { Vec3::Z } else { Vec3::X };
+        let target = if self.in_corridor { &mut self.corridor } else { &mut self.meshes };
+        for i in 0..ARCH_FACETS {
+            let angle = (i as f32 + 0.5) * step;
+            let radial = side * angle.cos() + Vec3::Y * angle.sin();
+            // Turned so the piece's own y axis points outwards from the
+            // centre, its length along the doorway.
+            let (rot, size) = if along_x {
+                (Quat::from_rotation_x(FRAC_PI_2 - angle), Vec3::new(to - from, thick, across))
+            } else {
+                (Quat::from_rotation_z(angle - FRAC_PI_2), Vec3::new(across, thick, to - from))
+            };
+            target.push((
+                Transform::from_translation(centre + radial * (inner + thick / 2.0))
+                    .with_rotation(rot)
+                    .with_scale(size),
+                mat.clone(),
+            ));
+        }
     }
 
     /// A beam sloping along z, spanning `x0..x1`: its centre line runs from
@@ -1337,6 +1406,10 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         );
         b.block(Vec3::new(cw, 0.0, z0), Vec3::new(cw + t, DOOR_H, z1), &wall, true);
         b.block(Vec3::new(-cw - t, 0.0, z0), Vec3::new(-cw, DOOR_H, z1), &wall, true);
+        if l.arched {
+            // A vault from one arched doorway to the other.
+            b.arch(&wall, Vec3::ZERO, Vec3::Z, z0, z1, 0.15);
+        }
         b.in_corridor = false;
         let parent = l
             .path
@@ -1355,27 +1428,50 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
 
     // Door frames, for subfolders and for the entrance back to the parent
     // (in the south wall, whose inner face is z = 0).
-    let entrance_frame = l.has_entrance.then_some((Vec3::ZERO, Vec3::Z));
+    let entrance_frame = l.has_entrance.then_some((Vec3::ZERO, Vec3::Z, l.arched));
     let subfolder_doors = l.doors.iter().filter(|dr| dr.floor < floors);
-    for (point, outward) in subfolder_doors.clone().map(|dr| (dr.point, dr.outward)).chain(entrance_frame) {
+    let frames = subfolder_doors.clone().map(|dr| (dr.point, dr.outward, dr.arched)).chain(entrance_frame);
+    for (point, outward, arched) in frames {
         let side = Vec3::new(outward.z, 0.0, -outward.x).abs();
         let depth_axis = outward.abs();
         let inward = -outward * 0.06;
+        // An arch's posts stop where its round top springs from.
+        let post_h = if arched { DOOR_H - ARCH_R } else { DOOR_H };
         for s in [-1.0, 1.0] {
             let c = point + side * s * (DOOR_W / 2.0 + FRAME_W / 2.0) + inward;
             let half = side * (FRAME_W / 2.0) + depth_axis * 0.06;
-            b.block(c - half, c + half + Vec3::Y * DOOR_H, &trim, false);
+            b.block(c - half, c + half + Vec3::Y * post_h, &trim, false);
+        }
+        if arched {
+            // The frame's round top, and the wall filling the doorway's
+            // square corners above it (just short of the wall's faces, so
+            // as not to lie in them).
+            b.arch(&trim, point, outward, -0.12, 0.0, FRAME_W);
+            b.arch(&wall, point, outward, 0.002, WALL_T - 0.002, 0.42);
+            continue;
         }
         let c = point + inward + Vec3::Y * (DOOR_H + 0.07);
         let half = side * (DOOR_W / 2.0 + 0.14) + depth_axis * 0.06 + Vec3::Y * 0.07;
         b.block(c - half, c + half, &trim, false);
     }
-    // Signs for subfolders.
+    // Signs for subfolders; the way into a repository's history is not a
+    // folder, and is marked as git's.
     for dr in subfolder_doors {
-        b.label(
-            dr.point - dr.outward * 0.3 + Vec3::Y * (DOOR_H + 0.45),
-            format!("{}/", dr.entry.name),
-        );
+        let at = dr.point - dr.outward * 0.3 + Vec3::Y * (DOOR_H + 0.45);
+        if dr.arched {
+            b.label_styled(at, dr.entry.name.clone(), LabelStyle::Git);
+        } else {
+            b.label(at, format!("{}/", dr.entry.name));
+        }
+    }
+
+    // A git history hall's placards and milestones.
+    for sign in &l.signs {
+        let half = Vec3::new(0.04, 0.0, 0.04);
+        b.solids.push(place.aabb(sign.post - half, sign.post + half + Vec3::Y * 0.95));
+    }
+    for c in &l.captions {
+        b.label_styled(c.pos, c.text.clone(), c.style);
     }
 
     // Bookcases. Pieces are described in the unit's own frame (front = +z)
@@ -1435,7 +1531,12 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     let mut notes = Vec::new();
     if let Some(err) = &l.error {
         notes.push(format!("cannot read this folder: {err}"));
-    } else if l.books.is_empty() && l.doors.is_empty() && l.units.is_empty() && l.readme.is_none() {
+    } else if l.books.is_empty()
+        && l.doors.is_empty()
+        && l.units.is_empty()
+        && l.readme.is_none()
+        && l.signs.is_empty()
+    {
         notes.push("(empty folder)".into());
     }
     if l.books_not_shown > 0 {
@@ -1519,6 +1620,7 @@ fn spawn_room(
         }
         books.push((tf, color.to_linear().to_f32_array()));
     }
+    books.extend(l.paint.iter().map(|(tf, color)| (*tf, color.to_linear().to_f32_array())));
     if !books.is_empty() {
         groups.push((assets.book.clone(), books));
     }
@@ -1580,6 +1682,13 @@ fn spawn_room(
                 bounds: place.aabb(lo, hi),
             });
         }
+        for sign in &l.signs {
+            p.spawn(Interactable {
+                kind: InteractKind::Commit,
+                entry: sign.entry.clone(),
+                bounds: place.aabb(sign.min, sign.max),
+            });
+        }
         // Invisible targets in each doorway so the HUD can describe the folder.
         for dr in l.doors.iter().filter(|dr| dr.floor < floors) {
             let side = Vec3::new(dr.outward.z, 0.0, -dr.outward.x).abs();
@@ -1594,17 +1703,34 @@ fn spawn_room(
         }
     });
 
-    for (anchor, text) in labels {
+    for (anchor, text, style) in labels {
+        // Git's own orange for what leads to a repository's history, with
+        // an outline, so it can't be taken for a folder's sign.
+        let git = Color::srgb(0.96, 0.47, 0.26);
+        let (size, color, background, outline, range) = match style {
+            LabelStyle::Plain => (14.0, Color::WHITE, Color::srgba(0.0, 0.0, 0.0, 0.55), None, LABEL_RANGE),
+            LabelStyle::Git => (15.0, git, Color::srgba(0.07, 0.03, 0.02, 0.85), Some(git), LABEL_RANGE),
+            LabelStyle::Month => (
+                14.0,
+                Color::srgb(1.0, 0.85, 0.4),
+                Color::srgba(0.0, 0.0, 0.0, 0.65),
+                None,
+                LABEL_RANGE,
+            ),
+        };
         commands.spawn((
             WorldLabel {
                 anchor,
                 room: l.path.clone(),
+                color,
+                range,
             },
             Text::new(text),
-            TextFont::from_font_size(14.0),
-            TextColor(Color::WHITE),
+            TextFont::from_font_size(size),
+            TextColor(color),
             TextLayout::justify(Justify::Center),
-            BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.55)),
+            BackgroundColor(background),
+            BorderColor::all(outline.unwrap_or(Color::NONE)),
             // Laid out once at the top-left corner; `update_labels` moves it
             // with a `UiTransform`, which doesn't redo the UI layout.
             Node {
@@ -1612,6 +1738,7 @@ fn spawn_room(
                 left: Val::Px(0.0),
                 top: Val::Px(0.0),
                 padding: UiRect::axes(Val::Px(5.0), Val::Px(2.0)),
+                border: UiRect::all(Val::Px(if outline.is_some() { 1.0 } else { 0.0 })),
                 ..default()
             },
             UiTransform::default(),

@@ -3,7 +3,8 @@
 //! This program is strictly read-only: it lists directories, reads metadata
 //! and reads the first few KiB of files for previews (all of an image or
 //! audio file, to show or play it). It never writes,
-//! creates, moves or deletes anything.
+//! creates, moves or deletes anything. For git repositories it runs `git`
+//! to list and show their history, which only reads too.
 //!
 //! Usage: museum-file-explorer [DIRECTORY]
 
@@ -14,6 +15,7 @@
 mod audioview;
 mod debug;
 mod fsread;
+mod gitlog;
 mod hud;
 mod imageview;
 mod layout;

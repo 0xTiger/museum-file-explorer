@@ -24,6 +24,9 @@
 //!
 //! Home directories (`/home/<user>`) get a fireplace on the east wall,
 //! which never has the stairwell.
+//!
+//! The root of a git repository gets one more doorway, the first, to a hall
+//! showing its history (see `gitlog.rs`).
 
 use std::collections::HashSet;
 use std::f32::consts::FRAC_PI_2;
@@ -33,6 +36,7 @@ use std::path::{Path, PathBuf};
 use bevy::prelude::*;
 
 use crate::fsread::{self, EntryKind, FsEntry};
+use crate::gitlog;
 
 pub const WALL_T: f32 = 0.3;
 pub const ROOM_H: f32 = 4.2;
@@ -68,7 +72,7 @@ pub fn room_height(floors: usize) -> f32 {
 }
 /// Rooms are at most this wide, so children always fit into their slots.
 pub const MAX_ROOM_W: f32 = 12.0;
-const MIN_ROOM_W: f32 = 8.0;
+pub const MIN_ROOM_W: f32 = 8.0;
 /// Spacing of doorways along the east/west walls.
 const SIDE_SLOT: f32 = MAX_ROOM_W + 1.5;
 const SIDE_MARGIN: f32 = 1.0;
@@ -234,6 +238,9 @@ pub struct Door {
     pub child_place: Place,
     /// Floor the doorway is on (0 = ground floor).
     pub floor: usize,
+    /// A round arch instead of a square doorway: the way into a git
+    /// repository's history rather than into a folder.
+    pub arched: bool,
 }
 
 /// One flight of stairs in a multi-floor room's stairwell, rising along z
@@ -356,6 +363,34 @@ pub struct Readme {
     pub pos: Vec3,
 }
 
+/// A commit's placard in a git history hall, which can be read like a book.
+pub struct Sign {
+    pub entry: FsEntry,
+    /// Foot of its post (local).
+    pub post: Vec3,
+    /// The box around its board (local).
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+/// How a floating label looks: like any other, or one of those that mark
+/// something to do with git.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LabelStyle {
+    Plain,
+    /// The doorway and the heading of a git history hall.
+    Git,
+    /// A milestone where the month changes.
+    Month,
+}
+
+/// A floating label at a point in the room (local).
+pub struct Caption {
+    pub pos: Vec3,
+    pub text: String,
+    pub style: LabelStyle,
+}
+
 pub struct RoomLayout {
     pub path: PathBuf,
     pub width: f32,
@@ -374,6 +409,14 @@ pub struct RoomLayout {
     pub books_not_shown: usize,
     pub rooms_not_shown: usize,
     pub error: Option<String>,
+    /// Whether the entrance (and its corridor) is a round arch: a git
+    /// history hall's.
+    pub arched: bool,
+    /// Coloured boxes (room space) that are only looked at: the graph on a
+    /// git history hall's floor and its placards.
+    pub paint: Vec<(Transform, Color)>,
+    pub signs: Vec<Sign>,
+    pub captions: Vec<Caption>,
 }
 
 impl RoomLayout {
@@ -830,6 +873,9 @@ pub fn compute(
     show_hidden: bool,
     always_show: &HashSet<PathBuf>,
 ) -> RoomLayout {
+    if gitlog::is_log_room(path) {
+        return gitlog::layout(path);
+    }
     let has_entrance = path.parent().is_some();
 
     let (entries, error) = match fsread::list_dir(path, show_hidden, always_show) {
@@ -870,6 +916,10 @@ pub fn compute(
         rooms_not_shown = normal.len().saturating_sub(keep);
         rooms = normal.into_iter().take(keep).chain(forced).collect();
         rooms.sort_by_key(|r| r.name.to_lowercase());
+    }
+    // A repository's history comes first, where `.git` itself would be.
+    if let Some(log) = gitlog::door(path) {
+        rooms.insert(0, log);
     }
 
     // Book groups: loose files first, then one group per bookcase-folder.
@@ -958,6 +1008,7 @@ pub fn compute(
     if let Some(n) = north {
         let point = Vec3::new(0.0, 0.0, -depth);
         doors.push(Door {
+            arched: gitlog::is_log_room(&n.path),
             entry: n,
             wall: Wall::North,
             point,
@@ -979,6 +1030,7 @@ pub fn compute(
         };
         let point = Vec3::new(outward.x * width / 2.0, floor as f32 * FLOOR_H, z);
         doors.push(Door {
+            arched: gitlog::is_log_room(&e.path),
             entry: e,
             wall,
             point,
@@ -1009,6 +1061,10 @@ pub fn compute(
         books_not_shown: not_shown,
         rooms_not_shown,
         error,
+        arched: false,
+        paint: Vec::new(),
+        signs: Vec::new(),
+        captions: Vec::new(),
     }
 }
 

@@ -8,6 +8,7 @@ use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 
 use crate::fsread::{self, EntryKind};
+use crate::gitlog;
 use crate::audioview::AudioPreview;
 use crate::imageview::ImagePreview;
 use crate::layout::{CORRIDOR_LEN, Place};
@@ -302,13 +303,15 @@ fn interact(
     let Some(item) = target.0.and_then(|e| items.get(e).ok()) else {
         return;
     };
-    if item.kind != InteractKind::Book {
+    if item.kind == InteractKind::Doorway {
         return;
     }
     let entry = &item.entry;
     let already_open = preview.0.as_ref().is_some_and(|(p, _)| *p == entry.path);
     preview.0 = if already_open {
         None
+    } else if item.kind == InteractKind::Commit {
+        Some((entry.path.clone(), gitlog::show(&entry.path)))
     } else if entry.kind == EntryKind::File && fsread::is_image(&entry.name) {
         image.start(entry.path.clone());
         Some((entry.path.clone(), "loading image...".into()))
@@ -333,7 +336,7 @@ fn interact(
 
 fn highlight_target(mut gizmos: Gizmos, target: Res<LookTarget>, items: Query<&Interactable>) {
     if let Some(item) = target.0.and_then(|e| items.get(e).ok())
-        && item.kind == InteractKind::Book
+        && item.kind != InteractKind::Doorway
     {
         let b = item.bounds;
         let tf = Transform::from_translation(b.center()).with_scale(b.half() * 2.0 + 0.01);
