@@ -134,14 +134,15 @@ pub fn preview(path: &Path) -> String {
     match text {
         Some(s) if !s.contains('\0') => {
             const MAX_LINES: usize = 3000;
-            const MAX_COLS: usize = 90;
+            // Markdown is laid out by the HUD, which wraps its long lines.
+            let max_cols = if is_markdown(path) { usize::MAX } else { 90 };
             let mut out: Vec<String> = s
                 .lines()
                 .take(MAX_LINES)
                 .map(|l| {
                     let l = l.replace('\t', "    ");
-                    if l.chars().count() > MAX_COLS {
-                        l.chars().take(MAX_COLS).chain("…".chars()).collect()
+                    if l.chars().count() > max_cols {
+                        l.chars().take(max_cols).chain("…".chars()).collect()
                     } else {
                         l
                     }
@@ -201,6 +202,19 @@ pub fn device(path: &Path) -> Option<Device> {
 #[cfg(not(unix))]
 pub fn device(_: &Path) -> Option<Device> {
     None
+}
+
+/// Whether a file's preview should be laid out as markdown.
+pub fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .is_some_and(|ext| matches!(ext.as_str(), "md" | "markdown" | "mdown" | "mkd"))
+}
+
+/// Whether a preview's text is a note from [`preview`] in place of the
+/// file's own text.
+pub fn is_notice(text: &str) -> bool {
+    text == "<empty file>" || text.starts_with("<cannot read: ") || text.starts_with("<binary file>\n")
 }
 
 /// Files in `/proc` whose preview is kept up to date while it is open.

@@ -17,6 +17,7 @@ mod fsread;
 mod hud;
 mod imageview;
 mod layout;
+mod markdown;
 mod noise;
 mod pcb;
 mod player;

@@ -2,10 +2,12 @@
 //! the floating labels above objects.
 
 use bevy::prelude::*;
+use bevy::text::LineHeight;
 
 use crate::audioview::{self, AudioPreview};
 use crate::fsread::{self, EntryKind};
 use crate::imageview::ImagePreview;
+use crate::markdown::{self, Content, Span};
 use crate::player::{LookTarget, Player, Preview};
 use crate::world::{Explorer, InteractKind, Interactable, VisibleRooms, WorldLabel};
 
@@ -50,6 +52,9 @@ struct PreviewPanel;
 struct PreviewTitle;
 #[derive(Component)]
 pub struct PreviewBody;
+/// Holds the blocks of a markdown file, shown in place of [`PreviewBody`].
+#[derive(Component)]
+struct PreviewMarkdown;
 #[derive(Component)]
 struct PreviewImage;
 #[derive(Component)]
@@ -288,17 +293,219 @@ fn setup_hud(mut commands: Commands) {
                     ..default()
                 },
             ))
-            .with_child((
-                PreviewBody,
+            .with_children(|p| {
+                p.spawn((
+                    PreviewBody,
+                    Text::new(""),
+                    TextFont::from_font_size(BODY_SIZE),
+                    TextColor(BODY_COLOR),
+                    Node {
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                ));
+                p.spawn((
+                    PreviewMarkdown,
+                    Node {
+                        display: Display::None,
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(9.0),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                ));
+            });
+        });
+}
+
+const BODY_SIZE: f32 = 13.0;
+const BODY_COLOR: Color = Color::srgb(0.85, 0.88, 0.92);
+const ACCENT_COLOR: Color = Color::srgb(1.0, 0.85, 0.4);
+const DIM_COLOR: Color = Color::srgb(0.55, 0.58, 0.64);
+const CODE_COLOR: Color = Color::srgb(0.62, 0.86, 0.7);
+const LINK_COLOR: Color = Color::srgb(0.5, 0.75, 1.0);
+/// Behind code, and the colour of rules and the bar beside a quote.
+const SHADE: Color = Color::srgba(1.0, 1.0, 1.0, 0.07);
+const LINE: Color = Color::srgba(1.0, 1.0, 1.0, 0.25);
+/// Wrapped lines of running text get a little more room than the default.
+const TEXT_LINE_HEIGHT: LineHeight = LineHeight::RelativeToFont(1.4);
+
+/// Spawns a run of styled text as one wrapping block. The only font is
+/// monospace with one weight, so the styles are told apart by colour.
+fn spawn_spans(parent: &mut ChildSpawnerCommands, spans: &[Span], size: f32, base: Color) {
+    parent
+        .spawn((
+            Text::new(""),
+            TextFont::from_font_size(size),
+            TEXT_LINE_HEIGHT,
+            Node {
+                flex_grow: 1.0,
+                flex_basis: Val::Px(0.0),
+                min_width: Val::Px(0.0),
+                ..default()
+            },
+        ))
+        .with_children(|text| {
+            for span in spans {
+                let s = span.style;
+                let color = if s.dim {
+                    DIM_COLOR
+                } else if s.code {
+                    CODE_COLOR
+                } else if s.link {
+                    LINK_COLOR
+                } else if s.strong {
+                    Color::WHITE
+                } else if s.emphasis {
+                    ACCENT_COLOR
+                } else {
+                    base
+                };
+                let mut e = text.spawn((
+                    TextSpan::new(span.text.clone()),
+                    TextFont::from_font_size(size),
+                    TextColor(color),
+                    TEXT_LINE_HEIGHT,
+                ));
+                if s.code {
+                    e.insert(TextBackgroundColor(SHADE));
+                }
+                if s.link {
+                    e.insert(Underline);
+                }
+                if s.strike {
+                    e.insert(Strikethrough);
+                }
+            }
+        });
+}
+
+/// Spawns text that keeps its own line breaks and columns, clipped at the
+/// panel's edge rather than wrapped.
+fn spawn_verbatim(parent: &mut ChildSpawnerCommands, parts: &[(&str, Color)], shaded: bool) {
+    parent
+        .spawn((
+            Node {
+                flex_grow: 1.0,
+                flex_basis: Val::Px(0.0),
+                min_width: Val::Px(0.0),
+                padding: UiRect::all(Val::Px(if shaded { 8.0 } else { 0.0 })),
+                overflow: Overflow::clip(),
+                ..default()
+            },
+            BackgroundColor(if shaded { SHADE } else { Color::NONE }),
+        ))
+        .with_children(|p| {
+            p.spawn((
                 Text::new(""),
-                TextFont::from_font_size(13.0),
-                TextColor(Color::srgb(0.85, 0.88, 0.92)),
+                TextFont::from_font_size(BODY_SIZE),
+                TextLayout::default().with_no_wrap(),
                 Node {
                     flex_shrink: 0.0,
                     ..default()
                 },
-            ));
+            ))
+            .with_children(|text| {
+                for (part, color) in parts {
+                    text.spawn((
+                        TextSpan::new(*part),
+                        TextFont::from_font_size(BODY_SIZE),
+                        TextColor(*color),
+                    ));
+                }
+            });
         });
+}
+
+fn spawn_markdown(parent: &mut ChildSpawnerCommands, blocks: &[markdown::Block]) {
+    for block in blocks {
+        // A marker hangs to the left of its item, in the item's own indent.
+        let indent = block.indent.saturating_sub(block.marker.is_some() as u8) as f32 * 26.0;
+        // Headings stand a little apart from what is above them.
+        let first = std::ptr::eq(block, &blocks[0]);
+        // List items sit closer together than other blocks.
+        let gap = match block.content {
+            Content::Heading(..) if !first => 8.0,
+            _ if block.indent > 0 && !first => -4.0,
+            _ => 0.0,
+        };
+        let mut row = parent.spawn(Node {
+            margin: UiRect::left(Val::Px(indent)).with_top(Val::Px(gap)),
+            ..default()
+        });
+        row.with_children(|row| {
+            for _ in 0..block.quote {
+                row.spawn((
+                    Node {
+                        width: Val::Px(3.0),
+                        margin: UiRect::right(Val::Px(10.0)),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                    BackgroundColor(LINE),
+                ));
+            }
+            if let Some(marker) = &block.marker {
+                row.spawn((
+                    Text::new(marker.clone()),
+                    TextFont::from_font_size(BODY_SIZE),
+                    TextColor(ACCENT_COLOR),
+                    TEXT_LINE_HEIGHT,
+                    TextLayout::default().with_no_wrap(),
+                    Node {
+                        min_width: Val::Px(26.0),
+                        padding: UiRect::right(Val::Px(6.0)),
+                        flex_shrink: 0.0,
+                        ..default()
+                    },
+                ));
+            }
+            let base = if block.quote > 0 { DIM_COLOR } else { BODY_COLOR };
+            match &block.content {
+                Content::Heading(level, spans) => {
+                    let (size, color) = match level {
+                        1 => (24.0, ACCENT_COLOR),
+                        2 => (19.0, ACCENT_COLOR),
+                        3 => (16.0, Color::WHITE),
+                        _ => (14.0, Color::WHITE),
+                    };
+                    // The two top levels get a line under them.
+                    if *level <= 2 {
+                        row.spawn((
+                            Node {
+                                flex_grow: 1.0,
+                                flex_basis: Val::Px(0.0),
+                                min_width: Val::Px(0.0),
+                                padding: UiRect::bottom(Val::Px(4.0)),
+                                border: UiRect::bottom(Val::Px(1.0)),
+                                ..default()
+                            },
+                            BorderColor::all(LINE),
+                        ))
+                        .with_children(|p| spawn_spans(p, spans, size, color));
+                    } else {
+                        spawn_spans(row, spans, size, color);
+                    }
+                }
+                Content::Paragraph(spans) => spawn_spans(row, spans, BODY_SIZE, base),
+                Content::Code(code) => spawn_verbatim(row, &[(code, CODE_COLOR)], true),
+                Content::Table(head, body) => {
+                    spawn_verbatim(row, &[(head, Color::WHITE), ("\n", base), (body, base)], false)
+                }
+                Content::Rule => {
+                    row.spawn((
+                        Node {
+                            flex_grow: 1.0,
+                            height: Val::Px(1.0),
+                            margin: UiRect::vertical(Val::Px(4.0)),
+                            ..default()
+                        },
+                        BackgroundColor(LINE),
+                    ));
+                }
+            }
+        });
+    }
 }
 
 fn update_labels(
@@ -437,11 +644,40 @@ fn update_preview(
     preview: Res<Preview>,
     mut panel: Single<&mut Visibility, With<PreviewPanel>>,
     mut title: Single<&mut Text, (With<PreviewTitle>, Without<PreviewBody>)>,
-    mut body: Single<&mut Text, (With<PreviewBody>, Without<PreviewTitle>)>,
+    body: Single<(&mut Text, &mut Node), (With<PreviewBody>, Without<PreviewTitle>)>,
+    rendered: Single<(Entity, &mut Node), (With<PreviewMarkdown>, Without<PreviewBody>)>,
     mut scroll: Single<&mut ScrollPosition, With<PreviewScroll>>,
+    mut commands: Commands,
+    // The markdown source the blocks on screen were made from, if any.
+    mut shown: Local<Option<String>>,
 ) {
     if !preview.is_changed() {
         return;
+    }
+    let (mut body, mut body_node) = body.into_inner();
+    let (rendered, mut rendered_node) = rendered.into_inner();
+    let source = preview
+        .0
+        .as_ref()
+        .filter(|(path, content)| fsread::is_markdown(path) && !fsread::is_notice(content))
+        .map(|(_, content)| content);
+    if shown.as_ref() != source {
+        commands.entity(rendered).despawn_children();
+        if let Some(source) = source {
+            let blocks = markdown::parse(source);
+            commands
+                .entity(rendered)
+                .with_children(|p| spawn_markdown(p, &blocks));
+        }
+        *shown = source.cloned();
+    }
+    let (plain, styled) = match source {
+        Some(_) => (Display::None, Display::Flex),
+        None => (Display::Flex, Display::None),
+    };
+    if body_node.display != plain {
+        body_node.display = plain;
+        rendered_node.display = styled;
     }
     match &preview.0 {
         Some((path, content)) => {
@@ -450,7 +686,11 @@ fn update_preview(
                 scroll.0 = Vec2::ZERO;
             }
             title.0 = format!("{}   [Q / E to close, PgUp / PgDn to scroll]", path.display());
-            body.0 = content.clone();
+            // Not shown for markdown, so no need to lay its text out twice.
+            let text = if source.is_some() { "" } else { content.as_str() };
+            if body.0 != text {
+                body.0 = text.into();
+            }
             **panel = Visibility::Inherited;
         }
         None => {
