@@ -462,6 +462,9 @@ struct Assets3d {
     stone: Mat,
     soot: Mat,
     fire: Mat,
+    /// The open README on its plinth: its pages and its cover.
+    paper: Mat,
+    leather: Mat,
     /// White material for books; their colours come from vertex colours.
     book: Mat,
     /// Books of executable files: their usual vertex colour, with darker
@@ -531,6 +534,8 @@ fn setup_assets(
         stone: mat(Color::srgb(0.47, 0.44, 0.41), 0.9),
         soot: mat(Color::srgb(0.05, 0.04, 0.04), 1.0),
         fire: Handle::default(),
+        paper: mat(Color::srgb(0.93, 0.89, 0.78), 0.9),
+        leather: mat(Color::srgb(0.33, 0.07, 0.06), 0.55),
         book: mat(Color::WHITE, 0.85),
         circuit: Handle::default(),
         random: [0, 1].map(|i| mat(random_book_color(i, 0.0), 0.5)),
@@ -1285,6 +1290,9 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         let breast_top = if floors > 1 { FLOOR_H - SLAB_T } else { top };
         build_fireplace(&mut b, assets, hw, hz, breast_top);
     }
+    if let Some(readme) = &l.readme {
+        build_lectern(&mut b, assets, readme);
+    }
     // Galleries around the open centre on the upper floors.
     // Railings along the edges of the open centre.
     let a = l.atrium_half();
@@ -1427,7 +1435,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     let mut notes = Vec::new();
     if let Some(err) = &l.error {
         notes.push(format!("cannot read this folder: {err}"));
-    } else if l.books.is_empty() && l.doors.is_empty() && l.units.is_empty() {
+    } else if l.books.is_empty() && l.doors.is_empty() && l.units.is_empty() && l.readme.is_none() {
         notes.push("(empty folder)".into());
     }
     if l.books_not_shown > 0 {
@@ -1562,6 +1570,14 @@ fn spawn_room(
                 kind: InteractKind::Book,
                 entry: book.entry.clone(),
                 bounds: place.aabb(book.center - book.size / 2.0, book.center + book.size / 2.0),
+            });
+        }
+        if let Some(readme) = &l.readme {
+            let (lo, hi) = open_book_box(readme.pos);
+            p.spawn(Interactable {
+                kind: InteractKind::Book,
+                entry: readme.entry.clone(),
+                bounds: place.aabb(lo, hi),
             });
         }
         // Invisible targets in each doorway so the HUD can describe the folder.
@@ -1724,6 +1740,80 @@ fn build_fireplace(b: &mut Builder, assets: &Assets3d, hw: f32, hz: f32, breast_
     b.fire = Some(Vec3::new(front - 0.4, 0.9, hz));
 }
 
+/// Half the width (across both pages) and half the length (along the spine)
+/// of the open README.
+const OPEN_BOOK_HALF: Vec2 = Vec2::new(0.31, 0.21);
+/// How far each half of the open book tilts up from the spine, in radians.
+const OPEN_BOOK_TILT: f32 = 0.16;
+
+/// The box around the open book on the plinth at `pos` (room space): what
+/// the player looks at to read it.
+fn open_book_box(pos: Vec3) -> (Vec3, Vec3) {
+    let half = Vec3::new(OPEN_BOOK_HALF.x, 0.0, OPEN_BOOK_HALF.y);
+    (pos + Vec3::Y * PLINTH_H - half, pos + Vec3::Y * (PLINTH_H + 0.12) + half)
+}
+
+/// A stone plinth with the room's README lying open on it, its spine along
+/// z so that it reads the right way up coming from the entrance: two halves
+/// tilted up from the spine, each a cover board with a block of pages on it
+/// and lines of writing on the top page.
+fn build_lectern(b: &mut Builder, assets: &Assets3d, readme: &Readme) {
+    let p = readme.pos;
+    let (stone, paper, leather, ink) = (&assets.stone, &assets.paper, &assets.leather, &assets.soot);
+
+    // Plinth: a base, a shaft and a top slab.
+    let slab = |b: &mut Builder, hx: f32, hz: f32, y0: f32, y1: f32| {
+        b.block(p + Vec3::new(-hx, y0, -hz), p + Vec3::new(hx, y1, hz), stone, false);
+    };
+    slab(b, PLINTH_HALF.x - 0.03, PLINTH_HALF.y - 0.03, 0.0, 0.14);
+    slab(b, PLINTH_HALF.x - 0.13, PLINTH_HALF.y - 0.11, 0.14, PLINTH_H - 0.08);
+    slab(b, PLINTH_HALF.x, PLINTH_HALF.y, PLINTH_H - 0.08, PLINTH_H);
+    let half = Vec3::new(PLINTH_HALF.x, 0.0, PLINTH_HALF.y);
+    b.solids.push(b.place.aabb(p - half, p + half + Vec3::Y * PLINTH_H));
+
+    // The book. Pieces of each half are given in the half's own frame: x
+    // outwards from the spine, y up from the cover's underside.
+    let spine = p + Vec3::Y * (PLINTH_H + 0.002);
+    let (cover_w, cover_t, cover_l) = (OPEN_BOOK_HALF.x - 0.01, 0.012, 2.0 * OPEN_BOOK_HALF.y - 0.02);
+    let (page_w, page_t, page_l) = (cover_w - 0.025, 0.034, cover_l - 0.03);
+    // Lines of writing: this far apart, the first this far from the top.
+    let (pitch, margin) = (0.028, 0.035);
+    let lines = ((page_l - 2.0 * margin) / pitch) as usize + 1;
+    for (side, salt) in [(-1.0f32, 3u64), (1.0, 4)] {
+        let rot = Quat::from_rotation_z(side * OPEN_BOOK_TILT);
+        let mut piece = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32, len: f32, mat: &Mat| {
+            let centre = Vec3::new(side * (x0 + x1) / 2.0, (y0 + y1) / 2.0, z);
+            b.meshes.push((
+                Transform::from_translation(spine + rot * centre)
+                    .with_rotation(rot)
+                    .with_scale(Vec3::new(x1 - x0, y1 - y0, len)),
+                mat.clone(),
+            ));
+        };
+        piece(0.0, cover_w, 0.0, cover_t, 0.0, cover_l, leather);
+        piece(0.004, 0.004 + page_w, cover_t, cover_t + page_t, 0.0, page_l, paper);
+        let top = cover_t + page_t;
+        for i in 0..lines {
+            // Ragged line ends; the last line of each page is a short one.
+            let full = page_w - 2.0 * margin;
+            let fill = if i + 1 == lines { 0.4 } else { 0.7 + 0.3 * line_len(&readme.entry.name, salt, i) };
+            // Writing starts at the left: the outer edge of the left page,
+            // the spine side of the right one.
+            let x0 = 0.004 + if side < 0.0 { margin + full * (1.0 - fill) } else { margin };
+            let z = -page_l / 2.0 + margin + pitch * i as f32;
+            piece(x0, x0 + full * fill, top - 0.001, top + 0.0015, z, 0.011, ink);
+        }
+    }
+}
+
+/// A stable pseudo-random number in `0..1` for line `i` of a page.
+fn line_len(name: &str, salt: u64, i: usize) -> f32 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (name, salt, i).hash(&mut h);
+    (h.finish() % 1000) as f32 / 1000.0
+}
+
 /// The staircase along the west wall of a multi-floor room: straight
 /// flights stacked one above the other, open to the gallery passing beside
 /// them. Each flight has a stringer and a balustrade on its open side; the
@@ -1880,6 +1970,8 @@ mod tests {
             stone: Handle::default(),
             soot: Handle::default(),
             fire: Handle::default(),
+            paper: Handle::default(),
+            leather: Handle::default(),
             book: Handle::default(),
             circuit: Handle::default(),
             random: default(),

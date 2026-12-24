@@ -104,6 +104,24 @@ const HEARTH_CUT: f32 = HEARTH_W / 2.0 + 0.3;
 /// Free space kept in front of the fireplace.
 const HEARTH_CLEARANCE: f32 = 1.2;
 
+/// Half the footprint (x, z) of the plinth that a room's `README.md` lies
+/// open on, and the height of its top.
+pub const PLINTH_HALF: Vec2 = Vec2::new(0.45, 0.32);
+pub const PLINTH_H: f32 = 1.0;
+/// Free floor kept between the plinth and freestanding bookcases: beside it
+/// (along a row), and in front of and behind it.
+const PLINTH_CLEARANCE: Vec2 = Vec2::new(0.8, 0.7);
+
+/// z of the plinth, which stands on the room's centre line: level with the
+/// first side doorways if the room has any, else halfway down the room.
+fn plinth_z(depth: f32, doors: &DoorPlan) -> f32 {
+    if doors.east_z.is_empty() && doors.west_z.is_empty() {
+        -depth / 2.0
+    } else {
+        side_z(0)
+    }
+}
+
 /// A folder becomes a bookcase (instead of a room) if it has at most this
 /// many files, counting files in its subfolders, provided those subfolders
 /// contain no further folders.
@@ -330,6 +348,14 @@ pub struct Book {
     pub size: Vec3,
 }
 
+/// A room's `README.md`, lying open on a plinth instead of standing on a
+/// shelf.
+pub struct Readme {
+    pub entry: FsEntry,
+    /// Centre of the plinth's footprint on the floor (local).
+    pub pos: Vec3,
+}
+
 pub struct RoomLayout {
     pub path: PathBuf,
     pub width: f32,
@@ -343,6 +369,7 @@ pub struct RoomLayout {
     pub hearth_z: Option<f32>,
     pub units: Vec<Unit>,
     pub books: Vec<Book>,
+    pub readme: Option<Readme>,
     pub shelf_dirs: usize,
     pub books_not_shown: usize,
     pub rooms_not_shown: usize,
@@ -563,6 +590,8 @@ struct DoorPlan {
     stairs: bool,
     /// Whether the room gets a fireplace (on the east wall).
     hearth: bool,
+    /// Whether the room gets a plinth for its `README.md`.
+    plinth: bool,
 }
 
 /// Rooms that get a fireplace: home directories.
@@ -673,6 +702,14 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
                     pos.x + UNIT_W / 2.0 > hw - HEARTH_D - HEARTH_STONE - HEARTH_CLEARANCE;
                 let near_z = (pos.z - hz).abs() < HEARTH_CUT + half_d;
                 if near_x && near_z {
+                    continue;
+                }
+            }
+            if doors.plinth {
+                // Leave space around the plinth, and nothing between it and
+                // the entrance, so it is in view on walking in.
+                let reach = PLINTH_HALF + PLINTH_CLEARANCE + Vec2::new(UNIT_W / 2.0, half_d);
+                if pos.x.abs() < reach.x && pos.z > plinth_z(depth, doors) - reach.y {
                     continue;
                 }
             }
@@ -813,6 +850,17 @@ pub fn compute(
         }
     }
 
+    // The README lies open on a plinth rather than standing on a shelf.
+    let is_readme = |f: &FsEntry, exact: bool| {
+        f.kind == EntryKind::File
+            && if exact { f.name == "README.md" } else { f.name.eq_ignore_ascii_case("README.md") }
+    };
+    let readme = files
+        .iter()
+        .position(|f| is_readme(f, true))
+        .or_else(|| files.iter().position(|f| is_readme(f, false)))
+        .map(|i| files.remove(i));
+
     // Keep forced rooms (ancestors of the start directory) when truncating.
     let mut rooms_not_shown = 0;
     if rooms.len() > MAX_CHILD_ROOMS {
@@ -875,6 +923,7 @@ pub fn compute(
         west_z: ground.iter().filter(|i| *i % 2 == 1).map(|i| side_z(i / 2)).collect(),
         stairs: floors > 1,
         hearth: has_hearth(path),
+        plinth: readme.is_some(),
     };
     let side_slots = ground.len().div_ceil(2);
     let min_depth =
@@ -952,6 +1001,10 @@ pub fn compute(
         hearth_z: hearth_z(depth, &plan),
         units,
         books,
+        readme: readme.map(|entry| Readme {
+            entry,
+            pos: Vec3::new(0.0, 0.0, plinth_z(depth, &plan)),
+        }),
         shelf_dirs: shelves.len(),
         books_not_shown: not_shown,
         rooms_not_shown,
@@ -1242,6 +1295,7 @@ mod tests {
                         east_z,
                         stairs,
                         hearth: true,
+                        plinth: false,
                     };
                     let case = format!("{east_doors} doors, stairs {stairs}, {rows} rows");
                     let hz = hearth_z(depth, &plan).unwrap_or_else(|| panic!("{case}: no fireplace"));
@@ -1369,5 +1423,57 @@ mod tests {
         assert_eq!(l.floors, 1);
         assert!(!l.has_stairs());
         assert!(l.doors.iter().any(|d| d.wall == Wall::North));
+    }
+
+    /// A room's README.md is taken off the shelves and put on a plinth on
+    /// the room's centre line, level with the first side doorways or (with
+    /// none) halfway down the room, clear of the bookcases.
+    #[test]
+    fn readme_lies_on_a_plinth_clear_of_bookcases() {
+        for (files, rooms) in [(0, 0), (40, 0), (400, 1), (1500, 0), (0, 3), (400, 5), (1500, 12)] {
+            let root =
+                std::env::temp_dir().join(format!("fv3d-readme-{files}-{rooms}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("README.md"), "# hello\n").unwrap();
+            for i in 0..files {
+                std::fs::write(root.join(format!("f{i:04}.txt")), "x").unwrap();
+            }
+            for i in 0..rooms {
+                std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
+            }
+            let l = compute(&root, false, &HashSet::new());
+            std::fs::remove_dir_all(&root).unwrap();
+
+            let readme = l.readme.as_ref().expect("no plinth");
+            assert_eq!(readme.entry.name, "README.md");
+            // A single subfolder's doorway is in the far wall, not a side one.
+            let z = if rooms > 1 { side_z(0) } else { -l.depth / 2.0 };
+            assert_eq!(readme.pos, Vec3::new(0.0, 0.0, z));
+            assert!(rooms < 2 || l.doors.iter().any(|d| d.wall != Wall::North && d.point.z == z));
+            assert_eq!(l.books.len(), files);
+            assert!(l.books.iter().all(|b| b.entry.name != "README.md"));
+            // Room to walk all the way round it.
+            let half = Vec3::new(PLINTH_HALF.x + 0.65, 0.0, PLINTH_HALF.y + 0.65);
+            let around = Aabb {
+                min: readme.pos - half,
+                max: readme.pos + half + Vec3::Y * PLINTH_H,
+            };
+            // Nothing stands between it and the entrance either.
+            let in_front = Aabb {
+                min: around.min,
+                max: Vec3::new(around.max.x, ROOM_H, -UnitKind::Wall.depth()),
+            };
+            for (i, u) in l.units.iter().enumerate() {
+                assert!(!overlaps(&unit_box(u), &around), "{files} files, {rooms} rooms: bookcase {i} crowds the plinth");
+                assert!(!overlaps(&unit_box(u), &in_front), "{files} files, {rooms} rooms: bookcase {i} hides the plinth");
+            }
+        }
+        let root = std::env::temp_dir().join(format!("fv3d-noreadme-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("notes.md"), "x").unwrap();
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(l.readme.is_none());
     }
 }

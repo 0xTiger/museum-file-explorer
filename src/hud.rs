@@ -370,7 +370,7 @@ fn update_path_text(explorer: Res<Explorer>, mut text: Single<&mut Text, With<Pa
     if let Some(l) = explorer.cached_layout(&explorer.current) {
         s += &format!(
             "{} books, {} bookcase folders, {} doorways",
-            l.books.len(),
+            l.books.len() + l.readme.is_some() as usize,
             l.shelf_dirs,
             l.doors.len()
         );
