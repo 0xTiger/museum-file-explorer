@@ -1,18 +1,19 @@
 //! A git repository's history as rooms: what `git log --oneline --graph
 //! --all` prints, laid out on the floor of a hall off the repository's
 //! root. The branch paths run along the floor, newest commit nearest the
-//! entrance; each commit has a placard beside the graph, and a milestone
-//! stands wherever the month changes.
+//! entrance; each commit is a mark on its path that can be read like a book
+//! (a square, or a star where branches or tags point at it), and a
+//! milestone stands wherever the month changes.
 //!
 //! The hall is a chain of galleries of [`GALLERY`] commits each, every one
 //! starting where the one before ends. Being rooms like any other, they
 //! are laid out, built, drawn and dropped again by the same means as
 //! folders (see `world.rs`), however long the history is. But they are
 //! joined openly, with no wall, doorway or corridor between them (see
-//! `Door::open`), and share one grid for the graph, one line of placards
-//! and one row of lamps, so the hall looks like a single room. Each gallery
-//! is as wide as the branch paths in it need: the placards' side wall runs
-//! straight, the other steps in and out.
+//! `Door::open`), and share one grid for the graph and one row of lamps,
+//! so the hall looks like a single room. Each gallery is as wide as the
+//! branch paths in it need: the milestones' side wall runs straight, the
+//! other steps in and out.
 //!
 //! None of them is a folder: the first gallery's path is the repository's
 //! root joined with [`ROOM_NAME`], each further one's is the previous one's
@@ -33,7 +34,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use bevy::prelude::*;
 
 use crate::fsread::{EntryKind, FsEntry};
-use crate::layout::{Caption, Door, LabelStyle, LampRow, MIN_ROOM_W, Place, RoomLayout, Sign, Wall};
+use crate::layout::{Caption, Door, GLINT_ALPHA, LabelStyle, LampRow, MIN_ROOM_W, Mark, Place, RoomLayout, Wall};
 
 /// Name of the hall, as the last part of its path. A repository with a
 /// real entry of that name in its root gets no hall (see [`door`]).
@@ -56,14 +57,12 @@ const END: f32 = 5.0;
 /// whole number of them long, so they stay evenly spaced from one gallery
 /// to the next.
 const LAMP_STEP: f32 = 10.0;
-/// The lamps' distance from the placards' side wall.
+/// The lamps' distance from the milestones' side wall.
 const LAMP_X: f32 = 4.0;
 /// Lamps of a neighbouring gallery near enough to light this one.
 const LAMPS_BEYOND: usize = 2;
-/// From the side wall to the row of placards, and from that to the first
-/// branch path.
-const SIGN_X: f32 = 1.2;
-const SIGN_GAP: f32 = 1.0;
+/// From the milestones' side wall to the first branch path.
+const GRAPH_X: f32 = 1.5;
 /// Spacing and width of the branch paths, and size of a commit on them.
 const LANE: f32 = 0.7;
 const LINE_W: f32 = 0.12;
@@ -72,9 +71,10 @@ const NODE: f32 = 0.34;
 const SIDE: f32 = 1.6;
 /// How far along a row a path that changes column runs at a slant.
 const BEND: f32 = 0.6;
-/// Height of a placard's centre, and its tilt towards the graph (radians).
-const SIGN_H: f32 = 1.0;
-const SIGN_TILT: f32 = 0.6;
+/// Half the floor (x, z) around a commit that counts as looking at it, and
+/// how high above the floor that reaches.
+const NODE_REACH: f32 = 0.3;
+const NODE_REACH_H: f32 = 0.1;
 
 /// Colours of the branch paths, as a terminal would have them.
 const LANE_COLORS: [Color; 8] = [
@@ -408,6 +408,16 @@ pub fn door(dir: &Path) -> Option<FsEntry> {
     Some(entry(ROOM_NAME.into(), path, EntryKind::Dir))
 }
 
+/// Whether a branch named `master` or `main`, here or on a remote, is among
+/// `refs`: a commit's decorations as `git log`'s `%D` lists them
+/// (`HEAD -> main, origin/main, tag: v1`).
+fn is_main(refs: &str) -> bool {
+    refs.split(", ").any(|r| {
+        let r = r.strip_prefix("HEAD -> ").unwrap_or(r);
+        !r.starts_with("tag: ") && matches!(r.rsplit('/').next(), Some("master" | "main"))
+    })
+}
+
 /// The commits of gallery `gallery` of a hall: from the first of these
 /// indices up to (not including) the second, as far as there are any.
 fn span(gallery: usize) -> (usize, usize) {
@@ -433,7 +443,7 @@ struct Part<'a> {
 impl Part<'_> {
     /// Width of the gallery: room for its columns, at their fixed spacing.
     fn width(&self) -> f32 {
-        (SIGN_X + SIGN_GAP + LANE * (self.tracks - 1) as f32 + SIDE).max(MIN_ROOM_W)
+        (GRAPH_X + LANE * (self.tracks - 1) as f32 + SIDE).max(MIN_ROOM_W)
     }
 
     /// Length of the gallery.
@@ -488,7 +498,7 @@ pub fn describe(path: &Path) -> Option<(PathBuf, String)> {
     Some((hall.to_path_buf(), commits))
 }
 
-/// What `git show --stat` prints for the commit behind a placard, whose
+/// What `git show --stat` prints for the commit behind a mark, whose
 /// path is its gallery's joined with the commit's hash.
 pub fn show(commit: &Path) -> String {
     let found = locate(commit).map(|(repo, ..)| repo).zip(commit.file_name());
@@ -534,7 +544,7 @@ pub fn layout(path: &Path) -> RoomLayout {
         entrance: None,
         lamps: None,
         paint: Vec::new(),
-        signs: Vec::new(),
+        marks: Vec::new(),
         captions: Vec::new(),
     };
     let Some((repo, _, gallery)) = locate(path) else {
@@ -568,16 +578,15 @@ pub fn layout(path: &Path) -> RoomLayout {
     l.depth = part.depth();
     let (hw, depth) = (l.width / 2.0, l.depth);
 
-    // Everything is placed from the side wall the placards stand along,
+    // Everything is placed from the side wall the milestones stand along,
     // which runs straight through the whole hall, and rows keep their
     // spacing across the joins: a gallery's ends lie halfway between rows.
-    let sign_x = -hw + SIGN_X;
-    let lane_x = |col: usize| sign_x + SIGN_GAP + col as f32 * LANE;
+    let lane_x = |col: usize| -hw + GRAPH_X + col as f32 * LANE;
     let lead = if start == 0 { LEAD } else { 0.0 };
     let row_z = |row: usize| -(lead + (row as f32 - start as f32 + 0.5) * ROW);
 
     // The neighbouring galleries are as wide as their own paths need, and
-    // joined openly: side walls flush along the placards, the opening as
+    // joined openly: side walls flush along the milestones, the opening as
     // wide as the narrower of the two.
     let prev = gallery.checked_sub(1).and_then(|g| self::part(history, g));
     let next = if has_next { self::part(history, gallery + 1) } else { None };
@@ -652,7 +661,7 @@ pub fn layout(path: &Path) -> RoomLayout {
     // from one end of the hall to the other.
     slab(
         &mut paint,
-        Vec2::new(sign_x - 0.6, if has_next { -depth } else { row_z(end - 1) - ROW }),
+        Vec2::new(lane_x(0) - 0.9, if has_next { -depth } else { row_z(end - 1) - ROW }),
         Vec2::new(lane_x(part.tracks - 1) + 0.9, if start > 0 { 0.0 } else { row_z(0) + ROW }),
         0.008,
         Color::srgb(0.035, 0.035, 0.045),
@@ -680,64 +689,38 @@ pub fn layout(path: &Path) -> RoomLayout {
         line(&mut paint, Vec2::new(lane_x(from), z), Vec2::new(lane_x(to), z - BEND * ROW), color);
     }
 
-    let wood = Color::srgb(0.2, 0.12, 0.07);
     for (i, (c, &(col, color))) in commits.iter().zip(nodes).enumerate() {
         let row = start + i;
         let (x, z) = (lane_x(col), row_z(row));
         let lane_color = LANE_COLORS[color % LANE_COLORS.len()];
 
-        // The commit: a white octagon with its path's colour at the centre.
-        for (size, top, tint) in [(NODE, 0.04, Color::srgb(0.95, 0.95, 0.95)), (NODE * 0.5, 0.046, lane_color)] {
-            for turn in [0.0, std::f32::consts::FRAC_PI_4] {
+        // The commit: a white square with its path's colour at the centre.
+        // Commits that branches or tags point at are gold, eight-pointed
+        // stars instead: two squares, one turned an eighth. The star of the
+        // main branch glints.
+        let marked = !c.refs.is_empty();
+        let glints = is_main(&c.refs);
+        let face = if marked { Color::srgb(1.0, 0.82, 0.3) } else { Color::srgb(0.95, 0.95, 0.95) };
+        let turns: &[f32] = if marked { &[0.0, std::f32::consts::FRAC_PI_4] } else { &[0.0] };
+        for (size, top, tint) in [(NODE, 0.04, face), (NODE * 0.5, 0.046, lane_color)] {
+            for &turn in turns {
                 paint.push((
                     Transform::from_xyz(x, top / 2.0, z)
                         .with_rotation(Quat::from_rotation_y(turn))
                         .with_scale(Vec3::new(size, top, size)),
-                    tint,
+                    if glints && size == NODE { tint.with_alpha(GLINT_ALPHA) } else { tint },
                 ));
             }
         }
-        // A faint line across to its placard, under the paths it crosses.
-        slab(
-            &mut paint,
-            Vec2::new(sign_x, z - 0.012),
-            Vec2::new(x, z + 0.012),
-            0.013,
-            Color::srgb(0.3, 0.3, 0.33),
-        );
-
-        // The placard: a post with a board tilted towards the graph, on a
-        // backing in the path's colour. Commits that branches or tags
-        // point at get a brighter board.
-        let post = Vec3::new(sign_x, 0.0, z);
-        paint.push((
-            Transform::from_translation(post + Vec3::Y * SIGN_H / 2.0).with_scale(Vec3::new(0.06, SIGN_H, 0.06)),
-            wood,
-        ));
-        let tilt = Quat::from_rotation_z(-SIGN_TILT);
-        let centre = post + Vec3::Y * SIGN_H;
-        let board = if c.refs.is_empty() { Color::srgb(0.80, 0.75, 0.62) } else { Color::srgb(1.0, 0.88, 0.45) };
-        paint.push((
-            Transform::from_translation(centre).with_rotation(tilt).with_scale(Vec3::new(0.42, 0.02, 0.78)),
-            lane_color,
-        ));
-        paint.push((
-            Transform::from_translation(centre + tilt * Vec3::Y * 0.014)
-                .with_rotation(tilt)
-                .with_scale(Vec3::new(0.34, 0.02, 0.7)),
-            board,
-        ));
 
         let mut info = format!("{} {}\n{}  {}", c.short, c.subject, c.author, c.date);
-        if !c.refs.is_empty() {
+        if marked {
             info += &format!("\n({})", c.refs);
         }
-        let half = Vec3::new(0.2, 0.16, 0.39);
-        l.signs.push(Sign {
+        l.marks.push(Mark {
             entry: entry(info, path.join(&c.short), EntryKind::Other),
-            post,
-            min: centre - half,
-            max: centre + half,
+            min: Vec3::new(x - NODE_REACH, 0.0, z - NODE_REACH),
+            max: Vec3::new(x + NODE_REACH, NODE_REACH_H, z + NODE_REACH),
         });
 
         // A milestone against the side wall and a line across the floor
@@ -854,6 +837,16 @@ mod tests {
         assert_ne!(g.nodes[0].1, g.nodes[3].1);
     }
 
+    #[test]
+    fn main_branches_are_told_from_other_refs() {
+        for refs in ["master", "HEAD -> main", "tag: v1, origin/main", "HEAD -> dev, upstream/master"] {
+            assert!(is_main(refs), "{refs}");
+        }
+        for refs in ["", "tag: main", "HEAD -> maintenance", "origin/HEAD", "main-2, tag: master"] {
+            assert!(!is_main(refs), "{refs}");
+        }
+    }
+
     /// A gallery's path gives its repository and its place in the chain,
     /// however deep; a commit's path leads back to the repository too.
     #[test]
@@ -885,6 +878,6 @@ mod tests {
         // Wider only once the paths need more than the narrowest room has.
         let wide = Part { tracks: 12, ..part(0, FIRST) };
         assert_eq!(part(0, FIRST).width(), MIN_ROOM_W);
-        assert!((wide.width() - (SIGN_X + SIGN_GAP + 11.0 * LANE + SIDE)).abs() < 1e-4);
+        assert!((wide.width() - (GRAPH_X + 11.0 * LANE + SIDE)).abs() < 1e-4);
     }
 }

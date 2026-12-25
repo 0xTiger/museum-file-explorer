@@ -472,7 +472,7 @@ pub struct Interactable {
 pub enum InteractKind {
     Book,
     Doorway,
-    /// A commit's placard in a git history hall; its entry's name is what
+    /// A commit's mark on the floor of a git history hall; its entry's name is what
     /// the HUD says about it, its path what `gitlog::show` reads it by.
     Commit,
 }
@@ -1571,11 +1571,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         }
     }
 
-    // A git history hall's placards and milestones.
-    for sign in &l.signs {
-        let half = Vec3::new(0.04, 0.0, 0.04);
-        b.solids.push(place.aabb(sign.post - half, sign.post + half + Vec3::Y * 0.95));
-    }
+    // A git history hall's milestones.
     for c in &l.captions {
         b.label_styled(c.pos, c.text.clone(), c.style);
     }
@@ -1653,7 +1649,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         && l.doors.is_empty()
         && l.units.is_empty()
         && l.readme.is_none()
-        && l.signs.is_empty()
+        && l.marks.is_empty()
     {
         notes.push("(empty folder)".into());
     }
@@ -1858,11 +1854,11 @@ fn spawn_room(
                 bounds: place.aabb(lo, hi),
             });
         }
-        for sign in &l.signs {
+        for mark in &l.marks {
             p.spawn(Interactable {
                 kind: InteractKind::Commit,
-                entry: sign.entry.clone(),
-                bounds: place.aabb(sign.min, sign.max),
+                entry: mark.entry.clone(),
+                bounds: place.aabb(mark.min, mark.max),
             });
         }
         // Invisible targets in each doorway so the HUD can describe the folder.

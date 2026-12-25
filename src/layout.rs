@@ -373,12 +373,15 @@ pub struct Readme {
     pub pos: Vec3,
 }
 
-/// A commit's placard in a git history hall, which can be read like a book.
-pub struct Sign {
+/// Alpha that marks a box of [`RoomLayout::paint`] as one a glint sweeps
+/// across. Must match `GLINT_ALPHA` in `portal_clip.wesl`, which draws it.
+pub const GLINT_ALPHA: f32 = 0.5;
+
+/// A commit's mark on the floor of a git history hall, which can be read
+/// like a book.
+pub struct Mark {
     pub entry: FsEntry,
-    /// Foot of its post (local).
-    pub post: Vec3,
-    /// The box around its board (local).
+    /// The box that counts as looking at it (local).
     pub min: Vec3,
     pub max: Vec3,
 }
@@ -446,9 +449,10 @@ pub struct RoomLayout {
     /// The ceiling lamps, if not the usual ones.
     pub lamps: Option<LampRow>,
     /// Coloured boxes (room space) that are only looked at: the graph on a
-    /// git history hall's floor and its placards.
+    /// git history hall's floor. Those with an alpha of [`GLINT_ALPHA`] are
+    /// as opaque as the rest, but glint.
     pub paint: Vec<(Transform, Color)>,
-    pub signs: Vec<Sign>,
+    pub marks: Vec<Mark>,
     pub captions: Vec<Caption>,
 }
 
@@ -1117,7 +1121,7 @@ pub fn compute(
         entrance: None,
         lamps: None,
         paint: Vec::new(),
-        signs: Vec::new(),
+        marks: Vec::new(),
         captions: Vec::new(),
     }
 }

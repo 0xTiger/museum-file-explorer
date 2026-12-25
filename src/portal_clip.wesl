@@ -35,6 +35,23 @@ const LAMP_RANGE: f32 = 16.0;
 const FIRE_COLOR: vec3<f32> = vec3(17507.0, 4592.0, 580.0);
 const FIRE_RANGE: f32 = 9.0;
 
+// Vertex alpha of the boxes a glint sweeps across (they are opaque all the
+// same). Must match `GLINT_ALPHA` in layout.rs.
+const GLINT_ALPHA: f32 = 0.5;
+// The glint: bands of light `GLINT_WIDTH` across and `GLINT_GAP` apart (m),
+// lying diagonally to the floor's grid and crossing it at `GLINT_SPEED`.
+const GLINT_WIDTH: f32 = 0.07;
+const GLINT_GAP: f32 = 4.0;
+const GLINT_SPEED: f32 = 1.6;
+const GLINT_COLOR: vec3<f32> = vec3(2.2, 2.0, 1.5);
+
+// How bright the glint is at `p` right now, from 0 to 1.
+fn glint(p: vec3<f32>) -> f32 {
+    let along = (p.x + p.z) * 0.70710678 + globals.time * GLINT_SPEED;
+    let d = (fract(along / GLINT_GAP) - 0.5) * GLINT_GAP;
+    return exp(-d * d / (GLINT_WIDTH * GLINT_WIDTH));
+}
+
 // Diffuse light arriving at `p` (with normal `n`) from a point light, with
 // the same falloff as Bevy's point lights.
 fn point_light(p: vec3<f32>, n: vec3<f32>, at: vec3<f32>, color: vec3<f32>, range: f32) -> vec3<f32> {
@@ -106,6 +123,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     }
 
     var pbr_input = pbr_input_from_standard_material(in, is_front);
+    // Only vertex colours give an opaque material this alpha.
+    let glints = abs(pbr_input.material.base_color.a - GLINT_ALPHA) < 0.02;
     pbr_input.material.base_color = alpha_discard(
         pbr_input.material.flags,
         pbr_input.material.alpha_cutoff,
@@ -118,6 +137,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         out.color.rgb + view.exposure * pbr_input.material.base_color.rgb / PI * light,
         out.color.a,
     );
+    if glints {
+        out.color = vec4(out.color.rgb + GLINT_COLOR * glint(pbr_input.world_position.xyz), out.color.a);
+    }
     out.color = main_pass_post_lighting_processing(pbr_input, out.color);
     return out;
 }
