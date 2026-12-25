@@ -50,7 +50,9 @@
 //! be. Only where they can stand ("bays") is laid out here, with some to
 //! spare: which process stands where changes all the time, and is the
 //! business of `world/engine.rs`. A bay holds a rack of up to
-//! [`BAY_LEVELS`] processes of the same name, one above the other.
+//! [`BAY_LEVELS`] processes of the same name, one above the other. The
+//! room always has at least two floors, for the height: a screen hangs
+//! from its ceiling (see `world/htop.rs`).
 
 use std::collections::HashSet;
 use std::f32::consts::FRAC_PI_2;
@@ -1520,6 +1522,10 @@ pub fn compute(
     // first subfolder straight ahead on the north wall.
     let floors = if rooms.len() > DOORS_PER_FLOOR {
         rooms.len().div_ceil(DOORS_PER_FLOOR)
+    } else if engine {
+        // Height for the screen that hangs over the racks (see
+        // `world/htop.rs`), however few doorways there are.
+        2
     } else {
         1
     };
@@ -1567,6 +1573,9 @@ pub fn compute(
     let side_slots = ground.len().div_ceil(2);
     let min_depth = (side_slots as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN)
         .max(8.0)
+        // The stairwell is between the second and third doorways of the
+        // west wall, whether those are there or not.
+        .max(if floors > 1 { (DOORS_PER_FLOOR / 2) as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN } else { 0.0 })
         .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z));
 
     // The room is made deeper until its bookcases hold all the books (and

@@ -70,6 +70,59 @@ pub struct Proc {
     pub cpu: f32,
     /// Memory it holds in RAM, in bytes.
     pub rss: u64,
+    /// How many threads it has.
+    pub threads: u64,
+}
+
+/// How the machine as a whole is doing: what `htop` has at its top.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct System {
+    /// Each processor's time over the last tick.
+    pub cpus: Vec<CpuLoad>,
+    pub memory: Memory,
+    pub swap: Swap,
+    /// Load averages over 1, 5 and 15 minutes.
+    pub load: [f32; 3],
+    /// Seconds since boot.
+    pub uptime: u64,
+}
+
+/// How a processor spent a stretch of time, as shares of it (0 to 1): on
+/// programs made less urgent ("nice"), on other programs, in the kernel
+/// (interrupts too), and taken by other machines sharing it. The rest it
+/// was idle.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CpuLoad {
+    pub nice: f32,
+    pub user: f32,
+    pub kernel: f32,
+    pub stolen: f32,
+}
+
+impl CpuLoad {
+    pub fn busy(&self) -> f32 {
+        self.nice + self.user + self.kernel + self.stolen
+    }
+}
+
+/// The RAM, in bytes, as `htop` divides it: what programs use, the
+/// kernel's buffers, what is shared, and the cache of files.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Memory {
+    pub total: u64,
+    pub used: u64,
+    pub buffers: u64,
+    pub shared: u64,
+    pub cache: u64,
+}
+
+/// The swap space, in bytes: what is used, and what of it is also still
+/// in RAM.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Swap {
+    pub total: u64,
+    pub used: u64,
+    pub cache: u64,
 }
 
 /// The processes at one moment, by number.
@@ -80,6 +133,7 @@ pub struct Snapshot {
     pub procs: Vec<Proc>,
     /// All the RAM there is, in bytes.
     pub mem_total: u64,
+    pub system: System,
 }
 
 /// What a state's letter stands for.
@@ -130,6 +184,8 @@ fn poll() {
     let mem_total = mem_total();
     // Processor time each process had used, in ticks, as of `then`.
     let mut used: HashMap<(u32, u64), u64> = HashMap::new();
+    // The same for each processor, by what it was spent on.
+    let mut cpu_times: Vec<CpuTimes> = Vec::new();
     let mut then: Option<Instant> = None;
     let mut seq = 0;
     loop {
@@ -171,13 +227,35 @@ fn poll() {
                 kernel: s.kernel,
                 cpu,
                 rss: s.rss_pages * page,
+                threads: s.threads,
             });
         }
         procs.sort_by_key(|p| p.pid);
         used = used_now;
+        let read = |file: &str| std::fs::read_to_string(file).unwrap_or_default();
+        let cpu_times_now = parse_cpu_times(&read("/proc/stat"));
+        let (memory, swap) = parse_meminfo(&read("/proc/meminfo"));
+        let numbers = |text: String| -> Vec<f32> {
+            text.split_ascii_whitespace().map_while(|n| n.parse().ok()).collect()
+        };
+        let load = numbers(read("/proc/loadavg"));
+        let system = System {
+            // Nothing to compare with the first time, or if processors
+            // have come or gone.
+            cpus: if then.is_some() && cpu_times.len() == cpu_times_now.len() {
+                cpu_times.iter().zip(&cpu_times_now).map(|(before, now)| cpu_load(before, now)).collect()
+            } else {
+                vec![CpuLoad::default(); cpu_times_now.len()]
+            },
+            memory,
+            swap,
+            load: std::array::from_fn(|i| load.get(i).copied().unwrap_or(0.0)),
+            uptime: numbers(read("/proc/uptime")).first().map_or(0, |secs| *secs as u64),
+        };
+        cpu_times = cpu_times_now;
         then = Some(now);
         seq += 1;
-        *LATEST.lock().unwrap() = Arc::new(Snapshot { seq, procs, mem_total });
+        *LATEST.lock().unwrap() = Arc::new(Snapshot { seq, procs, mem_total, system });
         std::thread::sleep(TICK.saturating_sub(now.elapsed()));
     }
 }
@@ -192,6 +270,73 @@ fn mem_total() -> u64 {
         .map_or(16 << 30, |kb| kb * 1024)
 }
 
+/// A processor's time so far, in ticks, as `/proc/stat` lists it: user,
+/// nice, system, idle, waiting for I/O, interrupts, soft interrupts and
+/// stolen.
+type CpuTimes = [u64; 8];
+
+/// The lines of `/proc/stat` for the processors one by one (`cpu0 ...`,
+/// not the `cpu` line for all of them together), in order.
+fn parse_cpu_times(stat: &str) -> Vec<CpuTimes> {
+    stat.lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let name = fields.next()?.strip_prefix("cpu")?;
+            if name.is_empty() || !name.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let mut times = [0; 8];
+            for (time, field) in times.iter_mut().zip(fields) {
+                *time = field.parse().ok()?;
+            }
+            Some(times)
+        })
+        .collect()
+}
+
+/// How a processor spent the time between two readings of its times.
+fn cpu_load(before: &CpuTimes, now: &CpuTimes) -> CpuLoad {
+    let spent: [u64; 8] = std::array::from_fn(|i| now[i].saturating_sub(before[i]));
+    let all = spent.iter().sum::<u64>().max(1) as f32;
+    let share = |ticks: u64| ticks as f32 / all;
+    CpuLoad {
+        user: share(spent[0]),
+        nice: share(spent[1]),
+        kernel: share(spent[2] + spent[5] + spent[6]),
+        stolen: share(spent[7]),
+    }
+}
+
+/// The RAM and the swap space as `/proc/meminfo` has them (in kB), divided
+/// up the way `htop` does.
+fn parse_meminfo(meminfo: &str) -> (Memory, Swap) {
+    let bytes = |name: &str| {
+        meminfo
+            .lines()
+            .find_map(|l| l.strip_prefix(name)?.strip_prefix(':')?.split_ascii_whitespace().next()?.parse::<u64>().ok())
+            .map_or(0, |kb| kb * 1024)
+    };
+    let (total, free, buffers, shared) = (bytes("MemTotal"), bytes("MemFree"), bytes("Buffers"), bytes("Shmem"));
+    // What can be given back at once, which is where what is shared is
+    // counted as well.
+    let cached = bytes("Cached") + bytes("SReclaimable");
+    let (swap_total, swap_cache) = (bytes("SwapTotal"), bytes("SwapCached"));
+    (
+        Memory {
+            total,
+            used: total.saturating_sub(free + buffers + cached),
+            buffers,
+            shared,
+            cache: cached.saturating_sub(shared),
+        },
+        Swap {
+            total: swap_total,
+            used: swap_total.saturating_sub(bytes("SwapFree") + swap_cache),
+            cache: swap_cache,
+        },
+    )
+}
+
 /// What of a `stat` file is of use here.
 #[derive(Debug, PartialEq)]
 struct Stat {
@@ -202,6 +347,7 @@ struct Stat {
     ticks: u64,
     start: u64,
     rss_pages: u64,
+    threads: u64,
 }
 
 /// Bit of a process's flags that marks a kernel thread (`PF_KTHREAD`).
@@ -220,6 +366,7 @@ fn parse_stat(stat: &str) -> Option<Stat> {
         state: fields.first()?.chars().next()?,
         kernel: field(9)? & KERNEL_THREAD != 0,
         ticks: field(14)? + field(15)?,
+        threads: field(20).unwrap_or(1),
         start: field(22)?,
         // Negative only in theory.
         rss_pages: field(24).unwrap_or(0),
@@ -268,6 +415,7 @@ mod tests {
                 ticks: 42,
                 start: 98765,
                 rss_pages: 2500,
+                threads: 5,
             })
         );
     }
@@ -284,6 +432,38 @@ mod tests {
     fn garbage_is_refused() {
         assert_eq!(parse_stat(""), None);
         assert_eq!(parse_stat("12 (x) S 1 2"), None);
+    }
+
+    #[test]
+    fn processors_one_by_one() {
+        let stat = "cpu  100 0 50 800 10 5 5 0 0 0\n\
+                    cpu0 60 0 20 400 5 5 0 0 0 0\n\
+                    cpu1 40 0 30 400 5 0 5 0 0 0\n\
+                    intr 12345 0 0\n";
+        let before = parse_cpu_times(stat);
+        assert_eq!(before, vec![[60, 0, 20, 400, 5, 5, 0, 0], [40, 0, 30, 400, 5, 0, 5, 0]]);
+        // A hundred ticks later: 10 on programs, 5 nice, 5 in the kernel.
+        let now = [70, 5, 23, 480, 5, 6, 1, 0];
+        let load = cpu_load(&before[0], &now);
+        assert_eq!(load, CpuLoad { nice: 0.05, user: 0.1, kernel: 0.05, stolen: 0.0 });
+        assert!((load.busy() - 0.2).abs() < 1e-6);
+        // No time at all between the readings is not a division by zero.
+        assert_eq!(cpu_load(&now, &now).busy(), 0.0);
+    }
+
+    #[test]
+    fn memory_as_htop_has_it() {
+        let meminfo = "MemTotal:       16000 kB\nMemFree:         4000 kB\nMemAvailable:   9000 kB\n\
+                       Buffers:          500 kB\nCached:          6000 kB\nSwapCached:       100 kB\n\
+                       SwapTotal:       8000 kB\nSwapFree:        5000 kB\nShmem:           1000 kB\n\
+                       SReclaimable:     500 kB\n";
+        let (memory, swap) = parse_meminfo(meminfo);
+        let kb = 1024;
+        assert_eq!(
+            memory,
+            Memory { total: 16000 * kb, used: 5000 * kb, buffers: 500 * kb, shared: 1000 * kb, cache: 5500 * kb }
+        );
+        assert_eq!(swap, Swap { total: 8000 * kb, used: 2900 * kb, cache: 100 * kb });
     }
 
     #[test]

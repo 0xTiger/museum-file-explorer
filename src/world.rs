@@ -33,7 +33,8 @@
 //! rather than square to the world.
 //!
 //! The lamps and fires are not light entities (the only ones are the green
-//! status lamps of the engine room, see `engine.rs`): `portal_clip.wesl` lights
+//! status lamps of the engine room, see `engine.rs`; the screen that hangs
+//! there, see `htop.rs`, only glows): `portal_clip.wesl` lights
 //! each room's geometry by that room's own lamps, so light doesn't pass
 //! through walls into other rooms, and costs the same however many rooms
 //! are in view. The spotlights on a repository's pile of commits cast
@@ -64,6 +65,7 @@ use crate::pcb;
 use crate::player::{EYE_HEIGHT, Player};
 
 mod engine;
+mod htop;
 mod rotunda;
 mod shadow;
 
@@ -184,7 +186,7 @@ impl Plugin for WorldPlugin {
             .init_resource::<VisibleRooms>()
             .init_resource::<SeenRooms>()
             .init_resource::<PortalDebug>()
-            .add_systems(Startup, setup_assets)
+            .add_systems(Startup, (setup_assets, htop::setup).chain())
             .add_systems(
                 Update,
                 (
@@ -193,6 +195,7 @@ impl Plugin for WorldPlugin {
                     (detect_current, refresh_known, engine::run_engines, stream_rooms, cull_rooms).chain(),
                     cycle_random_hues,
                     animate_fires,
+                    htop::update,
                 )
                     .in_set(WorldSystems),
             );
@@ -603,6 +606,10 @@ struct Assets3d {
     /// Books of `/dev/random` and `/dev/urandom`, whose colours keep
     /// changing (see `cycle_random_hues`).
     random: [Mat; 2],
+    /// The screen that hangs in the engine room, and the image it shows
+    /// (see `htop.rs`).
+    screen: Mat,
+    screen_image: Handle<Image>,
 }
 
 /// Degrees of hue the random devices' books turn through per second.
@@ -683,8 +690,11 @@ fn setup_assets(
         book: mat(Color::WHITE, 0.85),
         circuit: Handle::default(),
         random: [0, 1].map(|i| mat(random_book_color(i, 0.0), 0.5)),
+        screen: Handle::default(),
+        screen_image: images.add(htop::image()),
     };
     let assets = Assets3d {
+        screen: add(htop::material(assets.screen_image.clone())),
         circuit: add(StandardMaterial {
             base_color_texture: Some(images.add(pcb::texture())),
             perceptual_roughness: 0.85,
@@ -1680,6 +1690,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         build_lectern(&mut b, assets, readme);
     }
     engine::bases(&mut b, assets, l);
+    htop::case(&mut b, assets, l, top);
     // Galleries around the open centre on the upper floors.
     // Railings along the edges of the open centre.
     let a = l.atrium_half();
@@ -2051,6 +2062,7 @@ fn spawn_room(
     let corridor = spawn_meshes(group_by_material(corridor), (corridor_arches, Vec::new()), (&[], &[]), corridor_slot, false);
     if !l.bays.is_empty() {
         engine::spawn(commands, assets, mesh_assets, l, place, root, meshes, room_slot, own_solids);
+        htop::spawn(commands, assets, mesh_assets, l, meshes, room_slot, room_height(floors));
     }
     // The spotlights' shadow maps, for as many of them as there are layers
     // left: the others shine through everything. Each map on a thread of
@@ -3084,6 +3096,8 @@ mod tests {
             book: Handle::default(),
             circuit: Handle::default(),
             random: default(),
+            screen: Handle::default(),
+            screen_image: Handle::default(),
         }
     }
 
