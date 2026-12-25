@@ -1,6 +1,6 @@
 # museum-file-explorer
 
-Walk through your filesystem as a 3D museum: folders are rooms, files are books.
+Walk through your filesystem as a 3D museum: folders are rooms, files are books, images are framed pictures on the walls.
 
 ![A hallway with doorways labelled Documents/, Music/ and Videos/, and a bookshelf of files](docs/screenshot.png)
 

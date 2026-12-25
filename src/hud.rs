@@ -627,6 +627,9 @@ fn update_path_text(explorer: Res<Explorer>, mut text: Single<&mut Text, With<Pa
             l.shelf_dirs,
             l.doors.len()
         );
+        if !l.pictures.is_empty() {
+            s += &format!(", {} pictures", l.pictures.len());
+        }
         if l.floors > 1 {
             s += &format!(", {} floors", l.floors);
         }
@@ -684,10 +687,11 @@ fn update_target_text(
             }
         }
         (_, EntryKind::File) => format!(
-            "{}{link}\n{} - modified {}{ro}\n[E] read",
+            "{}{link}\n{} - modified {}{ro}\n[E] {}",
             e.name,
             fsread::human_size(e.size),
-            fsread::human_age(e.modified)
+            fsread::human_age(e.modified),
+            if fsread::is_image(&e.name) { "view" } else { "read" }
         ),
         _ if e.broken_link => format!(
             "{}\nbroken link -> {}\n[E] read",

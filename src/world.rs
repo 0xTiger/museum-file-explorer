@@ -41,9 +41,10 @@
 //! shadows all the same: from shadow maps drawn once, when the room is
 //! built (see `shadow.rs`), which the shader looks things up in.
 //!
-//! A room is built once and stays as it is, with one exception: the
+//! A room is built once and stays as it is, with two exceptions: the
 //! machines of the engine room, which follow the processes they stand for
-//! (see `engine.rs`).
+//! (see `engine.rs`), and the canvases of its pictures, which are blank
+//! until their images are loaded (see `pictures.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -66,6 +67,7 @@ use crate::player::{EYE_HEIGHT, Player};
 
 mod engine;
 mod htop;
+mod pictures;
 mod rotunda;
 mod shadow;
 
@@ -190,6 +192,7 @@ impl Plugin for WorldPlugin {
             .init_resource::<VisibleRooms>()
             .init_resource::<SeenRooms>()
             .init_resource::<PortalDebug>()
+            .init_resource::<pictures::Loads>()
             .add_systems(Startup, (setup_assets, htop::setup).chain())
             .add_systems(
                 Update,
@@ -200,6 +203,7 @@ impl Plugin for WorldPlugin {
                     cycle_random_hues,
                     animate_fires,
                     htop::update,
+                    pictures::load.after(stream_rooms),
                 )
                     .in_set(WorldSystems),
             );
@@ -614,6 +618,11 @@ struct Assets3d {
     /// (see `htop.rs`).
     screen: Mat,
     screen_image: Handle<Image>,
+    /// Pictures (see `pictures.rs`): their frames, a canvas with nothing
+    /// on it yet, and the shape of a canvas.
+    gilt: Mat,
+    blank: Mat,
+    canvas: Handle<Mesh>,
 }
 
 /// Degrees of hue the random devices' books turn through per second.
@@ -696,6 +705,9 @@ fn setup_assets(
         random: [0, 1].map(|i| mat(random_book_color(i, 0.0), 0.5)),
         screen: Handle::default(),
         screen_image: images.add(htop::image()),
+        gilt: mat(Color::srgb(0.62, 0.45, 0.14), 0.4),
+        blank: mat(Color::srgb(0.86, 0.83, 0.75), 0.95),
+        canvas: meshes.add(pictures::canvas_mesh()),
     };
     let assets = Assets3d {
         screen: add(htop::material(assets.screen_image.clone())),
@@ -1882,6 +1894,15 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         }
     }
 
+    // Pictures: their frames. The canvases are entities of their own (see
+    // `pictures::spawn`).
+    for picture in l.pictures.iter().filter(|p| p.floor() < floors) {
+        pictures::frame(&mut b, assets, picture);
+    }
+    for stand in &l.stands {
+        pictures::stand(&mut b, assets, *stand);
+    }
+
     // Ceiling lamps, roughly one per 10 m of depth unless the layout says
     // otherwise, each with a light just below it. Lights without a lamp
     // stand for the lamps of openly joined rooms, so the light is even
@@ -1939,6 +1960,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     } else if l.books.is_empty()
         && l.doors.is_empty()
         && l.units.is_empty()
+        && l.pictures.is_empty()
         && l.readme.is_none()
         && l.marks.is_empty()
     {
@@ -2106,6 +2128,7 @@ fn spawn_room(
         engine::spawn(commands, assets, mesh_assets, l, place, root, meshes, room_slot, own_solids);
         htop::spawn(commands, assets, mesh_assets, l, meshes, room_slot, room_height(floors));
     }
+    pictures::spawn(commands, assets, l, floors, meshes, room_slot);
     // The spotlights' shadow maps, for as many of them as there are layers
     // left: the others shine through everything. Each map on a thread of
     // its own.
@@ -2188,6 +2211,14 @@ fn spawn_room(
                 kind: InteractKind::Book,
                 entry: book.entry.clone(),
                 bounds: place.compose(book.place).boxed(-book.size / 2.0, book.size / 2.0),
+            });
+        }
+        for picture in l.pictures.iter().filter(|p| p.floor() < floors) {
+            let (lo, hi) = pictures::bounds(picture);
+            p.spawn(Interactable {
+                kind: InteractKind::Book,
+                entry: picture.entry.clone(),
+                bounds: place.compose(picture.place).boxed(lo, hi),
             });
         }
         if let Some(readme) = &l.readme {
@@ -3140,6 +3171,9 @@ mod tests {
             random: default(),
             screen: Handle::default(),
             screen_image: Handle::default(),
+            gilt: Handle::default(),
+            blank: Handle::default(),
+            canvas: Handle::default(),
         }
     }
 

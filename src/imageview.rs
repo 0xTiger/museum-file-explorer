@@ -1,5 +1,6 @@
 //! Image previews: decodes image files in the background (read-only) and
-//! hands the result to the HUD's preview panel.
+//! hands the result to the HUD's preview panel. The pictures on the walls
+//! (see `world/pictures.rs`) are decoded by the same means.
 
 use std::path::PathBuf;
 
@@ -64,17 +65,19 @@ struct Decoded {
     display: Vec2,
 }
 
-fn decode(path: PathBuf) -> Result<Decoded, String> {
-    let bytes = fsread::read_limited(&path, fsread::MAX_IMAGE_BYTES).map_err(|e| e.to_string())?;
+/// Reads the image file at `path` (read-only) and decodes it, downscaled to
+/// fit in `max` pixels each way. Also returns the size it had.
+pub fn load_rgba(path: &std::path::Path, max: u32) -> Result<(image::RgbaImage, UVec2), String> {
+    let bytes = fsread::read_limited(path, fsread::MAX_IMAGE_BYTES).map_err(|e| e.to_string())?;
     // The format is detected from the file contents, not the extension.
     let img = image::load_from_memory(&bytes).map_err(|e| e.to_string())?;
     let original = UVec2::new(img.width(), img.height());
-    let img = if original.max_element() > MAX_TEXTURE {
-        img.thumbnail(MAX_TEXTURE, MAX_TEXTURE)
-    } else {
-        img
-    };
-    let rgba = img.to_rgba8();
+    let img = if original.max_element() > max { img.thumbnail(max, max) } else { img };
+    Ok((img.to_rgba8(), original))
+}
+
+fn decode(path: PathBuf) -> Result<Decoded, String> {
+    let (rgba, original) = load_rgba(&path, MAX_TEXTURE)?;
     let (w, h) = rgba.dimensions();
     let size = Vec2::new(w as f32, h as f32);
     let scale = (MAX_DISPLAY / size).min_element().min(MAX_UPSCALE);

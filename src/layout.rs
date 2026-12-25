@@ -30,6 +30,22 @@
 //! Home directories (`/home/<user>`) get a fireplace on the east wall,
 //! which never has the stairwell.
 //!
+//! Image files are not books but framed pictures (see [`Picture`]). The
+//! bookcases come first: the pictures hang on the walls where a wall
+//! bookcase could have stood and none does, and when the walls are full,
+//! on both faces of freestanding panels ("stands") where the freestanding
+//! bookcases could have stood; the room is made larger until there is a
+//! place for each of them. A picture is as large as its image deserves:
+//! a large one takes up the wall (or the stands) of up to [`MAX_SPAN`]
+//! bookcases side by side, where those are free; the room is large enough
+//! for most to have two. A room with more than [`ROTUNDA_PICTURES`] of
+//! them is a rotunda: a round room like a repository's, without what
+//! belongs to the repository, with a ring of stands inside it, in
+//! straight rows with gaps between them to walk through: their outer
+//! faces are a ring of pictures facing the wall, their inner faces one
+//! facing the middle (see [`ring_stands`]). A folder with images in it is always a room, never a
+//! bookcase.
+//!
 //! The root of a git repository gets one more doorway, the first, to a hall
 //! showing its history, which is laid out by `gitlog.rs`, and a heap of
 //! cubes in the middle of the room, one for each commit (see `pile.rs`).
@@ -211,9 +227,57 @@ const STATUE_RING: f32 = 1.7;
 const STATUE_PITCH: f32 = 1.7;
 const MAX_STATUES: usize = 12;
 
+/// Round rooms that are round for their pictures alone are at least this
+/// large.
+const GALLERY_MIN_R: f32 = 6.0;
+
+/// A room with more pictures than this is round (see [`round_room`]).
+pub const ROTUNDA_PICTURES: usize = 20;
+/// Most pictures a room has; the images beyond them stand on the shelves
+/// as books, like other files.
+const MAX_PICTURES: usize = 100;
+/// The highest a picture's canvas gets. It is at most as wide as the
+/// bookcases it takes the place of, less [`PICTURE_MARGIN`], which leaves
+/// room for its frame and some wall between it and the next.
+pub const PICTURE_MAX_H: f32 = 1.8;
+pub const PICTURE_MARGIN: f32 = 0.25;
+/// How many bookcases' worth of wall, side by side, a picture takes up at
+/// most.
+pub const MAX_SPAN: usize = 3;
+/// How many of them the room is made large enough for each picture to
+/// have (if it is large enough to want them).
+const ROOMY_SPAN: usize = 2;
+/// Height of the middle of a picture above the floor.
+pub const PICTURE_Y: f32 = 1.6;
+/// Width of a picture's frame, round its canvas.
+pub const PICTURE_FRAME: f32 = 0.06;
+/// A stand: a freestanding panel with a picture on either face. As wide as
+/// a bookcase, so it stands where one could.
+pub const STAND_W: f32 = UNIT_W;
+pub const STAND_T: f32 = 0.12;
+pub const STAND_H: f32 = 2.75;
+/// A round room's ring of stands: how far inside the wall it is, how many
+/// stands there are in a row at most, and the gap to walk through after
+/// them, at least.
+const RING_AISLE: f32 = 3.6;
+/// In a repository's room, how far outside the ring of statues the ring
+/// of stands is at least.
+const RING_FROM_STATUES: f32 = 1.3;
+/// A round room grows upwards only if its radius is at least this, which
+/// leaves its wall room for the stairs between the entrance and the
+/// doorways, and to this many floors at most (it may have more for its
+/// doorways).
+const TALL_MIN_R: f32 = 10.0;
+const MAX_GROWN_FLOORS: usize = 4;
+const RING_RUN: usize = 3;
+const RING_GAP: f32 = 1.5;
+/// Images smaller than this many pixels (on their longer side) make
+/// smaller pictures: icons aren't blown up to the size of paintings.
+const PICTURE_FULL_PX: f32 = 768.0;
+
 /// A folder becomes a bookcase (instead of a room) if it has at most this
 /// many files, counting files in its subfolders, provided those subfolders
-/// contain no further folders.
+/// contain no further folders, and none of the files is an image.
 const SHELF_DIR_MAX_FILES: usize = 300;
 const MAX_BOOKS: usize = 1800;
 const MAX_CHILD_ROOMS: usize = 150;
@@ -590,6 +654,249 @@ pub struct Book {
     pub size: Vec3,
 }
 
+/// An image file, hung as a framed picture: on the wall, or on a stand.
+pub struct Picture {
+    pub entry: FsEntry,
+    /// The middle of its canvas, on the face of the wall (or the stand):
+    /// +x along that, +z out into the room.
+    pub place: Place,
+    /// Size of the canvas (width, height).
+    pub size: Vec2,
+}
+
+impl Picture {
+    /// The floor it hangs on.
+    pub fn floor(&self) -> usize {
+        floor_at(self.place.pos.y - PICTURE_Y)
+    }
+}
+
+/// Size of the canvas of an image of so many pixels on the wall of `span`
+/// bookcases side by side: its shape (within reason), as large as fits
+/// there and as it would be with all the wall it could want, which is
+/// smaller for small images.
+fn picture_size(pixels: (u32, u32), span: usize) -> Vec2 {
+    let (w, h) = (pixels.0.max(1) as f32, pixels.1.max(1) as f32);
+    let aspect = (w / h).clamp(0.25, 4.0);
+    let widest = MAX_SPAN as f32 * UNIT_W - PICTURE_MARGIN;
+    let fit = if aspect > widest / PICTURE_MAX_H {
+        Vec2::new(widest, widest / aspect)
+    } else {
+        Vec2::new(PICTURE_MAX_H * aspect, PICTURE_MAX_H)
+    };
+    let wanted = fit * (w.max(h) / PICTURE_FULL_PX).clamp(0.2, 1.0);
+    wanted * ((span as f32 * UNIT_W - PICTURE_MARGIN) / wanted.x).min(1.0)
+}
+
+/// How many bookcases' worth of wall the picture of such an image takes
+/// up, given the choice.
+fn wanted_span(pixels: (u32, u32)) -> usize {
+    let width = picture_size(pixels, MAX_SPAN).x + PICTURE_MARGIN;
+    ((width / UNIT_W - 1e-3).ceil() as usize).clamp(1, MAX_SPAN)
+}
+
+/// Somewhere a picture can hang: the wall behind a bookcase's slot, or a
+/// face of a stand in one.
+#[derive(Clone, Copy)]
+struct Spot {
+    /// Where the middle of the picture would be.
+    place: Place,
+    /// The stand it is on there, if it isn't on the wall.
+    stand: Option<Place>,
+    /// Which of a round room's facets it is on, if it is one that can be
+    /// joined to its neighbours (see [`round_room`]).
+    facet: Option<usize>,
+    /// Which unbroken row of spots it is in, among those of its tier: a
+    /// picture can take up several next to each other in a row.
+    run: usize,
+}
+
+impl Spot {
+    /// Whether `next` is the spot beside this one on its right (as seen by
+    /// who looks at it), in the same row.
+    fn then(&self, next: &Spot) -> bool {
+        match (self.facet, next.facet) {
+            (Some(a), Some(b)) => b == a + 1,
+            (None, None) => {
+                let (a, b) = (self.place, next.place);
+                self.stand.is_some() == next.stand.is_some()
+                    && (a.cos - b.cos).abs() < 1e-4
+                    && (a.sin - b.sin).abs() < 1e-4
+                    && a.apply(Vec3::X * UNIT_W).distance(b.pos) < 1e-3
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Puts the spots of a tier in order row by row, each row from left to
+/// right, the rows as they first come up, and says which row each is in.
+fn link_runs(tier: &mut Vec<Spot>) {
+    let n = tier.len();
+    let right: Vec<Option<usize>> = (0..n).map(|i| (0..n).find(|&j| j != i && tier[i].then(&tier[j]))).collect();
+    let mut first = vec![true; n];
+    for &j in right.iter().flatten() {
+        first[j] = false;
+    }
+    let mut ordered = Vec::with_capacity(n);
+    for (run, start) in (0..n).filter(|&i| first[i]).enumerate() {
+        let mut at = Some(start);
+        while let Some(i) = at {
+            ordered.push(Spot { run, ..tier[i] });
+            at = right[i];
+        }
+    }
+    *tier = ordered;
+}
+
+/// Where the pictures can hang, given the slots no bookcase took (and
+/// which facet each is on, in a round room: see [`Spot::facet`]), in the
+/// order they are to be used, as tiers: the walls behind the slots of the
+/// ground floor's wall bookcases, then both faces of stands in the slots
+/// of freestanding ones, then the walls of the galleries, floor by floor.
+/// With `mixed`, the first two are one tier: walls and stands are used
+/// alike.
+fn picture_tiers(free: &[(UnitKind, Place)], facets: &[Option<usize>], mixed: bool) -> Vec<Vec<Spot>> {
+    // From the middle of a bookcase's footprint to the wall behind it,
+    // and from the middle of a stand's to its faces.
+    let back = Place::new(Vec3::new(0.0, PICTURE_Y, -UnitKind::Wall.depth() / 2.0), 0);
+    let faces = [
+        Place::new(Vec3::new(0.0, PICTURE_Y, STAND_T / 2.0), 0),
+        Place::new(Vec3::new(0.0, PICTURE_Y, -STAND_T / 2.0), 2),
+    ];
+    let walls = |floor: usize| -> Vec<Spot> {
+        free.iter()
+            .enumerate()
+            .filter(|(_, (kind, p))| *kind == UnitKind::Wall && floor_at(p.pos.y) == floor)
+            .map(|(i, (_, p))| Spot { place: p.compose(back), stand: None, facet: facets.get(i).copied().flatten(), run: 0 })
+            .collect()
+    };
+    // One face of all the stands, then the other.
+    let stands: Vec<Spot> = faces
+        .iter()
+        .flat_map(|face| {
+            free.iter()
+                .filter(|(kind, _)| *kind == UnitKind::Freestanding)
+                .map(|(_, p)| Spot { place: p.compose(*face), stand: Some(*p), facet: None, run: 0 })
+        })
+        .collect();
+    let top = free.iter().map(|(_, p)| floor_at(p.pos.y)).max().unwrap_or(0);
+    let mut tiers = vec![walls(0)];
+    if mixed {
+        tiers[0].extend(stands);
+    } else {
+        tiers.push(stands);
+    }
+    tiers.extend((1..=top).map(walls));
+    tiers.iter_mut().for_each(link_runs);
+    tiers
+}
+
+/// Gives each picture (an image file and its size in pixels) the spots it
+/// hangs on, of those the bookcases have left (see [`picture_tiers`]):
+/// one, or several side by side for a large picture. A tier is only used
+/// once those before it are full, which is when the next picture would no
+/// longer have the room it should (see [`ROOMY_SPAN`]); the pictures of a
+/// tier are spread evenly over it, and then take up what is free beside
+/// them, as far as they want it. `None` if there are too few places.
+fn hang_pictures(pictures: &[(FsEntry, (u32, u32))], tiers: &[Vec<Spot>]) -> Option<Vec<Vec<Spot>>> {
+    let mut hung = Vec::new();
+    for tier in tiers {
+        let rest = &pictures[hung.len()..];
+        let (mut n, mut room) = (0, tier.len());
+        while let Some(want) = rest.get(n).map(|(_, pixels)| wanted_span(*pixels).min(ROOMY_SPAN)) {
+            if want > room {
+                break;
+            }
+            room -= want;
+            n += 1;
+        }
+        // The first and the last spot of each picture.
+        let mut spans: Vec<(usize, usize)> = (0..n).map(|i| (2 * i + 1) * tier.len() / (2 * n)).map(|at| (at, at)).collect();
+        let mut taken = vec![false; tier.len()];
+        for &(at, _) in &spans {
+            taken[at] = true;
+        }
+        // One more spot for each that wants it, then another.
+        for size in 2..=MAX_SPAN {
+            for (span, (_, pixels)) in spans.iter_mut().zip(rest) {
+                if wanted_span(*pixels) < size || span.1 - span.0 + 2 != size {
+                    continue;
+                }
+                // How many spots are free on either side of it, in its
+                // row; it takes one from the side with fewer, which leaves
+                // more for the picture on the other side.
+                let run = tier[span.0].run;
+                let free = |j: usize| j < tier.len() && !taken[j] && tier[j].run == run;
+                let left = (1..=span.0).take_while(|d| free(span.0 - d)).count();
+                let right = (1..).take_while(|d| free(span.1 + d)).count();
+                let pick = match (left, right) {
+                    (0, 0) => None,
+                    (l, r) if r == 0 || (l > 0 && l <= r) => Some(span.0 - 1),
+                    _ => Some(span.1 + 1),
+                };
+                if let Some(j) = pick {
+                    taken[j] = true;
+                    *span = (span.0.min(j), span.1.max(j));
+                }
+            }
+        }
+        hung.extend(spans.into_iter().map(|(a, b)| tier[a..=b].to_vec()));
+    }
+    (hung.len() == pictures.len()).then_some(hung)
+}
+
+/// The picture of an image on spots that are in a straight line (those
+/// it was given by [`hang_pictures`]): in the middle of them.
+fn flat_picture((entry, pixels): &(FsEntry, (u32, u32)), spots: &[Spot]) -> Picture {
+    let middle = spots.iter().map(|s| s.place.pos).sum::<Vec3>() / spots.len() as f32;
+    Picture { entry: entry.clone(), place: Place { pos: middle, ..spots[0].place }, size: picture_size(*pixels, spots.len()) }
+}
+
+/// The stands that the pictures on the given spots need.
+fn stands_of(hung: &[Vec<Spot>]) -> Vec<Place> {
+    let mut stands: Vec<Place> = Vec::new();
+    for stand in hung.iter().flatten().filter_map(|s| s.stand) {
+        if !stands.contains(&stand) {
+            stands.push(stand);
+        }
+    }
+    stands
+}
+
+/// Where the stands of a round room's ring can be: in straight rows of up
+/// to [`RING_RUN`], each row [`RING_AISLE`] inside the wall at its middle
+/// (but no nearer the middle of the room than `inside`) and square to the
+/// way there, with gaps of at least [`RING_GAP`] between
+/// the rows to walk through, one of the gaps straight ahead of the
+/// entrance; none beside the stairs. Their fronts are towards the middle
+/// of the room: so their backs are a ring of pictures that faces
+/// outwards, their fronts one that faces inwards.
+fn ring_stands(round: &Round, inside: f32) -> Vec<Place> {
+    use std::f32::consts::{PI, TAU};
+    let r = (round.radius - RING_AISLE).max(inside);
+    let runs = ((TAU * r / (RING_RUN as f32 * STAND_W + RING_GAP)) as usize).max(2);
+    let span = TAU / runs as f32;
+    // As many as leave the gap between the ends of two rows.
+    let reach = r * ((span - RING_GAP / r) / 2.0).max(0.0).tan();
+    let count = ((2.0 * reach / STAND_W) as usize).min(RING_RUN);
+    let mut out = Vec::new();
+    for run in 0..runs {
+        let row = round.frame(PI + span * (run as f32 + 0.5), r);
+        for i in 0..count {
+            let stand = row.compose(Place::new(Vec3::X * ((i as f32 - (count as f32 - 1.0) / 2.0) * STAND_W), 0));
+            let off = stand.pos - round.centre;
+            let bearing = off.x.atan2(-off.z);
+            let clear = (STAIR_CLEARANCE + STAND_W) / r;
+            if round.stairs.is_some_and(|(low, high)| bearing > low - clear && bearing < high + clear) {
+                continue;
+            }
+            out.push(stand);
+        }
+    }
+    out
+}
+
 /// A round room: its wall is a ring of flat stretches (facets) whose
 /// corners lie on a circle, under a dome.
 pub struct Round {
@@ -771,6 +1078,10 @@ pub struct RoomLayout {
     pub hearth_z: Option<f32>,
     pub units: Vec<Unit>,
     pub books: Vec<Book>,
+    pub pictures: Vec<Picture>,
+    /// The stands that some of the pictures are on: the middle of each
+    /// one's footprint on the (ground) floor, its faces towards ±z.
+    pub stands: Vec<Place>,
     pub readme: Option<Readme>,
     pub shelf_dirs: usize,
     pub books_not_shown: usize,
@@ -823,6 +1134,8 @@ impl RoomLayout {
             hearth_z: None,
             units: Vec::new(),
             books: Vec::new(),
+            pictures: Vec::new(),
+            stands: Vec::new(),
             readme: None,
             shelf_dirs: 0,
             books_not_shown: 0,
@@ -1309,11 +1622,12 @@ pub fn floor_at(y: f32) -> usize {
 
 /// Puts each group of books into consecutive bookcases, each group starting
 /// on a fresh one. Returns `None` if there are not enough slots. Unused slots
-/// are dropped, so no empty bookcases are built.
+/// are dropped, so no empty bookcases are built: with the bookcases and
+/// the books, returns how many of the slots (the first so many) were used.
 fn fill_slots(
     groups: &[(Option<String>, Vec<FsEntry>)],
     slots: &[(UnitKind, Place)],
-) -> Option<(Vec<Unit>, Vec<Book>)> {
+) -> Option<(Vec<Unit>, Vec<Book>, usize)> {
     let mut units = Vec::new();
     let mut books = Vec::new();
     let mut next = 0;
@@ -1348,7 +1662,7 @@ fn fill_slots(
         }
         finish(current.0, current.1, label.clone(), &mut books);
     }
-    Some((units, books))
+    Some((units, books, next))
 }
 
 enum Child {
@@ -1374,6 +1688,10 @@ fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> C
             return Child::Room(e);
         }
         if c.kind != EntryKind::Dir {
+            // Pictures want walls to hang on.
+            if fsread::is_image(&c.name) {
+                return Child::Room(e);
+            }
             top_files.push(c.clone());
             continue;
         }
@@ -1384,7 +1702,7 @@ fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> C
         let Ok(sub) = fsread::list_dir(&c.path, show_hidden, always_show) else {
             return Child::Room(e);
         };
-        if sub.iter().any(|s| s.kind == EntryKind::Dir) {
+        if sub.iter().any(|s| s.kind == EntryKind::Dir || fsread::is_image(&s.name)) {
             return Child::Room(e);
         }
         sub_files.extend(sub.into_iter().map(|mut s| {
@@ -1460,6 +1778,24 @@ pub fn compute(
         .or_else(|| files.iter().position(|f| is_readme(f, false)))
         .map(|i| files.remove(i));
 
+    // Images hang on the walls as pictures, each the shape of its image:
+    // those that are what their names say, as far as their headers tell.
+    let mut pictures: Vec<(FsEntry, (u32, u32))> = Vec::new();
+    files.retain(|f| {
+        let hangs = !engine
+            && pictures.len() < MAX_PICTURES
+            && f.kind == EntryKind::File
+            && f.size <= fsread::MAX_IMAGE_BYTES
+            && fsread::is_image(&f.name);
+        match hangs.then(|| fsread::image_size(&f.path)).flatten() {
+            Some(pixels) => {
+                pictures.push((f.clone(), pixels));
+                false
+            }
+            None => true,
+        }
+    });
+
     // Keep forced rooms (ancestors of the start directory) when truncating.
     let mut rooms_not_shown = 0;
     if rooms.len() > MAX_CHILD_ROOMS {
@@ -1479,6 +1815,7 @@ pub fn compute(
     let ages: Vec<f32> = files
         .iter()
         .chain(&readme)
+        .chain(pictures.iter().map(|(f, _)| f))
         .chain(shelves.iter().flat_map(|(_, f)| f))
         .filter_map(|f| f.modified)
         .map(|m| now.duration_since(m).map_or(0.0, |d| d.as_secs_f32() / 86400.0))
@@ -1519,13 +1856,12 @@ pub fn compute(
         ..RoomLayout::blank(path)
     };
     // The commits, in a heap. All but small repositories get a round room
-    // for it.
+    // for it, and so does any room with many pictures.
     let heap = stats.as_ref().map(|s| Heap::new(s.commits.len(), &path.to_string_lossy()));
-    if let (Some(stats), Some(heap)) = (&stats, &heap) {
-        let size = gitlog::RepoSize::of(stats.count);
-        if size != gitlog::RepoSize::Small {
-            return round_room(common, rooms, &groups, readme, stats, heap, size);
-        }
+    let repo = stats.as_deref().zip(heap.as_ref());
+    let size = stats.as_ref().map(|s| gitlog::RepoSize::of(s.count));
+    if size.is_some_and(|s| s != gitlog::RepoSize::Small) || pictures.len() > ROTUNDA_PICTURES {
+        return round_room(common, rooms, &groups, &pictures, readme, repo, size);
     }
 
     // Many subfolders: stack the doorways into floors (east and west walls
@@ -1589,9 +1925,10 @@ pub fn compute(
         .max(if floors > 1 { (DOORS_PER_FLOOR / 2) as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN } else { 0.0 })
         .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z));
 
-    // The room is made deeper until its bookcases hold all the books (and
-    // an engine room has the bays it wants): each step is room for one more
-    // bookcase along every wall and row.
+    // The room is made deeper until its bookcases hold all the books, what
+    // they leave free has room for all the pictures (and an engine
+    // room has the bays it wants): each step is room for one more bookcase
+    // along every wall and row.
     let arrange = |width: f32| {
         (0usize..)
             .find_map(|step| {
@@ -1600,7 +1937,10 @@ pub fn compute(
                     return None;
                 }
                 let slots = bookcase_slots(width, depth, &plan);
-                fill_slots(&groups, &slots).map(|(u, b)| (depth, u, b))
+                let (units, books, used) = fill_slots(&groups, &slots)?;
+                let hung = hang_pictures(&pictures, &picture_tiers(&slots[used..], &[], false))?;
+                let hung = (pictures.iter().zip(&hung).map(|(p, spots)| flat_picture(p, spots)).collect::<Vec<_>>(), stands_of(&hung));
+                Some((depth, units, books, hung))
             })
             .unwrap()
     };
@@ -1617,7 +1957,7 @@ pub fn compute(
         width = MAX_ROOM_W;
         arranged = arrange(MAX_ROOM_W);
     }
-    let (depth, units, books) = arranged;
+    let (depth, units, books, (pictures, stands)) = arranged;
 
     // Doorways.
     let mut doors = Vec::new();
@@ -1665,6 +2005,8 @@ pub fn compute(
         hearth_z: hearth_z(depth, &plan),
         units,
         books,
+        pictures,
+        stands,
         readme: readme.map(|entry| Readme {
             entry,
             pos: Vec3::new(0.0, 0.0, plinth_z(depth, &plan)),
@@ -1678,9 +2020,23 @@ pub fn compute(
     l
 }
 
-/// Lays out the round room of a repository that isn't small: the heap of
-/// its commits in the middle under spotlights, statues of its authors in a
-/// ring round that, and doorways and bookcases round the wall.
+/// Lays out a round room. That of a repository that isn't small (`repo`:
+/// what is known of its history, and the heap of its commits) has the heap
+/// in the middle under spotlights, statues of its authors in a ring round
+/// that, and doorways and bookcases round the wall. That of a folder with
+/// many pictures, a rotunda, has the pictures round the wall where the
+/// bookcases leave room and on a ring of stands inside it (see
+/// [`ring_stands`]), as many on the one as on the other for the room they
+/// have, and nothing in the middle but the README's plinth, if there is
+/// one. In a repository's, the stands are only for the pictures the wall
+/// has no room for. Where a large picture takes up several facets of the
+/// wall, those become one, so the wall behind it is flat (in rooms of one
+/// floor: the facets are the same on every floor).
+///
+/// A room with pictures whose wall is too little for them (and for the
+/// books) grows upwards as well as outwards, three floors for every two
+/// steps outwards, once it is large enough for the stairs (see [`TALL_MIN_R`]): the pictures the ground
+/// floor has no room for hang along the galleries.
 ///
 /// The doorways take up the far half of the wall, so the rooms behind them
 /// stay clear of this room's parent, evenly spread about the point opposite
@@ -1693,18 +2049,18 @@ fn round_room(
     common: RoomLayout,
     rooms: Vec<FsEntry>,
     groups: &[(Option<String>, Vec<FsEntry>)],
+    pictures: &[(FsEntry, (u32, u32))],
     readme: Option<FsEntry>,
-    stats: &gitlog::Stats,
-    heap: &Heap,
-    size: gitlog::RepoSize,
+    repo: Option<(&gitlog::Stats, &Heap)>,
+    size: Option<gitlog::RepoSize>,
 ) -> RoomLayout {
     use std::f32::consts::{FRAC_PI_4, PI};
-    let floors = if rooms.len() > DOORS_PER_FLOOR {
+    let door_floors = if rooms.len() > DOORS_PER_FLOOR {
         rooms.len().div_ceil(DOORS_PER_FLOOR)
     } else {
         1
     };
-    let per_floor = if floors > 1 { DOORS_PER_FLOOR } else { rooms.len() };
+    let per_floor = if door_floors > 1 { DOORS_PER_FLOOR } else { rooms.len() };
     // An odd number of doorways has one in the middle, opposite the
     // entrance; the rest are on either side by turns, starting on the east.
     let centred = per_floor % 2 == 1;
@@ -1722,9 +2078,10 @@ fn round_room(
     bearings.sort_by(f32::total_cmp);
 
     let for_size = match size {
-        gitlog::RepoSize::Small | gitlog::RepoSize::Medium => ROUND_MIN_R[0],
-        gitlog::RepoSize::Large => ROUND_MIN_R[1],
-        gitlog::RepoSize::Massive => ROUND_MIN_R[2],
+        None => GALLERY_MIN_R,
+        Some(gitlog::RepoSize::Small | gitlog::RepoSize::Medium) => ROUND_MIN_R[0],
+        Some(gitlog::RepoSize::Large) => ROUND_MIN_R[1],
+        Some(gitlog::RepoSize::Massive) => ROUND_MIN_R[2],
     };
     let for_doors = if per_floor > 1 {
         ROUND_SLOT_HALF / (spacing / 2.0).tan() - CORRIDOR_LEN + 0.1
@@ -1733,13 +2090,15 @@ fn round_room(
     };
     // The dome rises no further than the room is wide, and has to clear
     // the pile.
-    let for_dome = heap.height + PILE_HEADROOM - room_height(floors);
-    let mut radius = for_size.max(heap.radius + ROUND_AROUND_PILE).max(for_doors).max(for_dome);
+    let for_dome = repo.map_or(0.0, |(_, heap)| heap.height + PILE_HEADROOM - room_height(door_floors));
+    let for_pile = repo.map_or(0.0, |(_, heap)| heap.radius + ROUND_AROUND_PILE);
+    let mut radius = for_size.max(for_pile).max(for_doors).max(for_dome);
 
     // The wall at a given radius, and the bookcases along it; the room
-    // grows until those hold all its books.
+    // grows until those hold all its books and leave room for all its
+    // pictures.
     let wall_depth = UnitKind::Wall.depth();
-    let build = |radius: f32| {
+    let build = |radius: f32, floors: usize| {
         let mut round = Round {
             centre: Vec3::ZERO,
             radius,
@@ -1773,31 +2132,82 @@ fn round_room(
 
         let clear = STAIR_CLEARANCE / radius;
         let stairs = round.stairs.map(|(low, high)| (low - clear, high + clear));
-        let mut slots: Vec<(f32, Place)> = round
+        let mut slots: Vec<(f32, Place, usize)> = round
             .facets
             .iter()
-            .filter(|f| !f.door && round.chord(f).0 * 2.0 >= FACET_W - 1e-3)
-            .filter(|f| !stairs.is_some_and(|(low, high)| f.to > low && f.from < high))
-            .map(|f| (f.bearing(), round.facet_frame(f).compose(Place::new(Vec3::Z * (wall_depth / 2.0), 0))))
+            .enumerate()
+            .filter(|(_, f)| !f.door && round.chord(f).0 * 2.0 >= FACET_W - 1e-3)
+            .filter(|(_, f)| !stairs.is_some_and(|(low, high)| f.to > low && f.from < high))
+            .map(|(i, f)| (f.bearing(), round.facet_frame(f).compose(Place::new(Vec3::Z * (wall_depth / 2.0), 0)), i))
             .collect();
         // Fill the wall starting near the entrance and working round.
         slots.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()).then(b.0.total_cmp(&a.0)));
+        // The facet of each slot, where facets can be joined.
+        let facets: Vec<Option<usize>> = slots.iter().map(|s| (floors == 1).then_some(s.2)).collect();
         // The ground floor first, then the galleries, floor by floor.
         let slots: Vec<_> = (0..floors)
             .flat_map(|floor| {
                 let up = Vec3::Y * (floor as f32 * FLOOR_H);
-                slots.iter().map(move |(_, p)| (UnitKind::Wall, Place { pos: p.pos + up, ..*p }))
+                slots.iter().map(move |(_, p, _)| (UnitKind::Wall, Place { pos: p.pos + up, ..*p }))
             })
             .collect();
-        (round, slots)
+        (round, slots, facets)
     };
-    let (round, units, books) = loop {
-        let (round, slots) = build(radius);
-        if let Some((units, books)) = fill_slots(groups, &slots) {
-            break (round, units, books);
+    // A room with pictures grows upwards as well, once it is large enough
+    // for the stairs: by three floors for every two steps outwards (a
+    // floor, a step, two floors, a step, and so on).
+    let mut floors = door_floors;
+    let top_floors = if pictures.is_empty() { door_floors } else { door_floors.max(MAX_GROWN_FLOORS) };
+    let mut step = 0;
+    let (mut round, units, books, hung) = loop {
+        let (round, slots, facets) = build(radius, floors);
+        let hung = fill_slots(groups, &slots).and_then(|(units, books, used)| {
+            let mut free = slots[used..].to_vec();
+            let mut facets = facets.get(used..).unwrap_or_default().to_vec();
+            facets.resize(free.len(), None);
+            let inside = repo.map_or(0.0, |(_, heap)| heap.radius + STATUE_RING + RING_FROM_STATUES);
+            free.extend(ring_stands(&round, inside).into_iter().map(|p| (UnitKind::Freestanding, p)));
+            Some((units, books, hang_pictures(pictures, &picture_tiers(&free, &facets, repo.is_none()))?))
+        });
+        if let Some((units, books, hung)) = hung {
+            break (round, units, books, hung);
         }
-        radius += 1.5;
+        let upwards = radius >= TALL_MIN_R && floors < top_floors;
+        if upwards && ![1, 4].contains(&(step % 5)) {
+            floors += 1;
+        } else {
+            radius += 1.5;
+        }
+        step += upwards as usize;
     };
+    // The pictures. The facets one takes up on the wall become one facet,
+    // which it hangs in the middle of.
+    let stands = stands_of(&hung);
+    let mut joined: Vec<(usize, usize)> = Vec::new();
+    let pictures: Vec<Picture> = pictures
+        .iter()
+        .zip(&hung)
+        .map(|(picture, spots)| {
+            let (Some(first), Some(last)) = (spots[0].facet, spots[spots.len() - 1].facet) else {
+                return flat_picture(picture, spots);
+            };
+            joined.push((first, last));
+            let facet = Facet { from: round.facets[first].from, to: round.facets[last].to, door: false };
+            Picture {
+                entry: picture.0.clone(),
+                place: round.facet_frame(&facet).compose(Place::new(Vec3::Y * PICTURE_Y, 0)),
+                size: picture_size(picture.1, spots.len()),
+            }
+        })
+        .collect();
+    for (first, last) in joined {
+        round.facets[first].to = round.facets[last].to;
+        for f in &mut round.facets[first + 1..=last] {
+            // Nothing is left of these.
+            f.from = f.to;
+        }
+    }
+    round.facets.retain(|f| f.to > f.from);
     let centre = round.centre;
 
     // All the doorway facets are alike: as far from the centre.
@@ -1806,7 +2216,7 @@ fn round_room(
         .into_iter()
         .enumerate()
         .map(|(i, entry)| {
-            let (floor, slot) = if floors > 1 { (i / DOORS_PER_FLOOR, i % DOORS_PER_FLOOR) } else { (0, i) };
+            let (floor, slot) = if door_floors > 1 { (i / DOORS_PER_FLOOR, i % DOORS_PER_FLOOR) } else { (0, i) };
             let bearing = slot_bearing(slot);
             let outward = bearing_dir(bearing);
             let point = centre + outward * door_r + Vec3::Y * (floor as f32 * FLOOR_H);
@@ -1824,7 +2234,9 @@ fn round_room(
         })
         .collect();
 
-    let ring = heap.radius + STATUE_RING;
+    // The README is in the ring of statues, on the side of the entrance;
+    // with no pile to stand round, in the middle of the room.
+    let ring = repo.map_or(0.0, |(_, heap)| heap.radius + STATUE_RING);
     let mut l = RoomLayout {
         width: 2.0 * radius,
         depth: 2.0 * radius,
@@ -1832,14 +2244,18 @@ fn round_room(
         doors,
         units,
         books,
-        // In the ring of statues, on the side of the entrance.
+        pictures,
+        stands,
         readme: readme.map(|entry| Readme { entry, pos: centre + Vec3::Z * ring }),
         round: Some(round),
         ..common
     };
+    let Some((stats, heap)) = repo else {
+        return l;
+    };
     let spots = match size {
-        gitlog::RepoSize::Massive => 4,
-        gitlog::RepoSize::Large => 3,
+        Some(gitlog::RepoSize::Massive) => 4,
+        Some(gitlog::RepoSize::Large) => 3,
         _ => 2,
     };
     heap.place(&mut l, stats, centre, spots);
@@ -2526,6 +2942,263 @@ pub mod tests {
         });
         std::fs::remove_dir_all(&root).unwrap();
         l
+    }
+
+    /// A throwaway folder with `images` images of various shapes, `files`
+    /// other files and `rooms` subfolders that each become a room, laid
+    /// out.
+    fn gallery(images: usize, files: usize, rooms: usize) -> RoomLayout {
+        let name = format!("fv3d-gallery-{images}-{files}-{rooms}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..images {
+            let (w, h) = [(64, 48), (300, 500), (1200, 300), (16, 16), (900, 800)][i % 5];
+            image::RgbaImage::new(w, h).save(root.join(format!("p{i:03}.png"))).unwrap();
+        }
+        for i in 0..files {
+            std::fs::write(root.join(format!("f{i:04}.txt")), "x").unwrap();
+        }
+        for i in 0..rooms {
+            std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
+        }
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        l
+    }
+
+    /// Images are pictures, not books: each in a place of its own, the
+    /// shape of its image, on a wall where a wall bookcase could stand and
+    /// none does, or on a face of a stand that is clear of everything
+    /// else. More than `ROTUNDA_PICTURES` of them make the room round,
+    /// with a ring of stands that can be walked through.
+    #[test]
+    fn images_hang_where_bookcases_leave_room() {
+        for (images, files, rooms) in [
+            (1, 0, 0),
+            (3, 40, 2),
+            (20, 0, 0),
+            (20, 1500, 3),
+            (12, 1700, 0),
+            (21, 0, 0),
+            (21, 600, 5),
+            (40, 1500, 12),
+            (100, 0, 0),
+            (100, 300, 20),
+            (7, 900, 20),
+        ] {
+            let case = format!("{images} images, {files} files, {rooms} rooms");
+            let l = gallery(images, files, rooms);
+            assert_eq!(l.pictures.len(), images, "{case}");
+            assert_eq!(l.books.len(), files, "{case}");
+            assert!(l.books.iter().all(|b| !fsread::is_image(&b.entry.name)), "{case}");
+            assert_eq!(l.round.is_some(), images > ROTUNDA_PICTURES, "{case}");
+            assert!(l.pile.is_none() && l.statues.is_empty(), "{case}");
+            assert_eq!(l.doors.len(), rooms, "{case}");
+            let back = UnitKind::Wall.depth() / 2.0;
+            let mut on_stands = 0;
+            for (i, p) in l.pictures.iter().enumerate() {
+                assert!(p.floor() < l.floors, "{case}");
+                let widest = MAX_SPAN as f32 * UNIT_W - PICTURE_MARGIN;
+                assert!(p.size.x <= widest + 1e-4 && p.size.y <= PICTURE_MAX_H + 1e-4, "{case}: {}", p.size);
+                assert!(p.size.min_element() > 0.05, "{case}: {}", p.size);
+                // With its frame, as wide as so many bookcases.
+                let wide = p.size.x + 2.0 * PICTURE_FRAME;
+                assert!(wide < MAX_SPAN as f32 * UNIT_W, "{case}");
+                for q in &l.pictures[..i] {
+                    // Side by side they don't touch; else they are well
+                    // apart, or on the two faces of a stand.
+                    let there = p.place.to_local(q.place.pos);
+                    let (facing, apart) = (q.place.rotate(Vec3::Z).dot(p.place.rotate(Vec3::Z)), there.length());
+                    if facing > 0.999 && there.z.abs() < 1e-3 && there.y.abs() < 1e-3 {
+                        assert!(there.x.abs() > (p.size.x + q.size.x) / 2.0 + 2.0 * PICTURE_FRAME, "{case}: pictures overlap");
+                    } else {
+                        assert!(apart > 0.6 || (facing < -0.99 && apart > STAND_T - 1e-3), "{case}: pictures overlap");
+                    }
+                }
+                // On stands: on their faces, looking away from them, and
+                // not reaching past them.
+                let behind = Place { pos: p.place.apply(Vec3::new(0.0, -PICTURE_Y, -STAND_T / 2.0)), ..p.place };
+                let under: Vec<f32> = l
+                    .stands
+                    .iter()
+                    .map(|s| behind.to_local(s.pos))
+                    .filter(|at| at.z.abs() < 1e-3 && at.y.abs() < 1e-3 && at.x.abs() < MAX_SPAN as f32 * UNIT_W / 2.0)
+                    .map(|at| at.x)
+                    .collect();
+                if !under.is_empty() {
+                    let reach = |side: f32| under.iter().map(|x| x * side).fold(f32::MIN, f32::max) + STAND_W / 2.0;
+                    assert!(reach(1.0) >= wide / 2.0 && reach(-1.0) >= wide / 2.0, "{case}: picture wider than its stands");
+                    on_stands += 1;
+                    continue;
+                }
+                // Else on the wall. Where a bookcase's middle would be, in
+                // front of it:
+                let slot = p.place.apply(Vec3::new(0.0, -PICTURE_Y, back));
+                assert!((slot.y - p.floor() as f32 * FLOOR_H).abs() < 1e-3, "{case}");
+                for u in l.units.iter().filter(|u| u.kind == UnitKind::Wall) {
+                    assert!(u.place.pos.distance(slot) > wide / 2.0 + UNIT_W / 2.0 - 0.1, "{case}: picture behind a bookcase");
+                }
+                // facing into the room,
+                let inside = p.place.apply(Vec3::Z * 0.5);
+                let outside = p.place.apply(Vec3::Z * -0.05);
+                let feet = |v: Vec3| Vec3::new(v.x, p.floor() as f32 * FLOOR_H, v.z);
+                assert!(l.contains(feet(inside), l.floors), "{case}");
+                match &l.round {
+                    Some(r) => assert!((outside - r.centre).xz().length() > r.radius - 1.0, "{case}"),
+                    None => assert!(!l.contains(feet(outside), l.floors), "{case}"),
+                }
+                // and clear of the doorways.
+                for d in l.doors.iter().filter(|d| d.floor == p.floor()) {
+                    assert!((d.point - feet(p.place.pos)).length() > DOOR_W / 2.0 + wide / 2.0, "{case}");
+                }
+            }
+            // No more stands than their pictures need, at most one picture
+            // on either face, and each clear of the bookcases and of the
+            // other stands.
+            assert!(l.stands.len() <= MAX_SPAN * on_stands && on_stands <= 2 * l.stands.len(), "{case}");
+            for (i, s) in l.stands.iter().enumerate() {
+                assert!(s.pos.y == 0.0 && l.contains(s.pos, l.floors), "{case}");
+                for u in &l.units {
+                    assert!(u.place.pos.distance(s.pos) > UNIT_W - 0.01, "{case}: stand in a bookcase");
+                }
+                for o in &l.stands[..i] {
+                    assert!(o.pos.distance(s.pos) > STAND_W - 1e-3, "{case}: stands overlap");
+                }
+            }
+            match &l.round {
+                // A rotunda's stands are a ring with an aisle outside it
+                // and room in the middle, open straight ahead of the
+                // entrance, and has pictures on both of its faces.
+                Some(r) => {
+                    assert!(!l.stands.is_empty(), "{case}");
+                    let mut faces = [0, 0];
+                    for s in &l.stands {
+                        let off = (s.pos - r.centre).xz();
+                        let ring = r.radius - RING_AISLE;
+                        assert!(off.length() < r.radius - 3.0, "{case}: too little room round the stands");
+                        assert!(off.length() > ring - 1e-3 && off.length() < ring.hypot(RING_RUN as f32 * STAND_W / 2.0), "{case}");
+                        assert!(ring > 2.0, "{case}");
+                        assert!(off.x.abs() > DOOR_W / 2.0 - 0.3 || off.y < 0.0, "{case}: stand in the way in");
+                    }
+                    for p in &l.pictures {
+                        let off = p.place.pos - r.centre;
+                        if off.xz().length() < r.radius - 2.0 {
+                            faces[(p.place.rotate(Vec3::Z).dot(off) > 0.0) as usize] += 1;
+                        }
+                    }
+                    assert!(faces[0] > 0 && faces[1] > 0, "{case}: {faces:?}");
+                }
+                // Elsewhere stands are only for what the walls can't hold
+                // with room to spare.
+                None => assert!(l.stands.is_empty() || files > 1000 || images > 10, "{case}"),
+            }
+        }
+        // A wide image, a tall one, an icon and a large one, with room
+        // to spare: the large ones take up more than a bookcase would.
+        let l = gallery(5, 0, 0);
+        let size = |name: &str| l.pictures.iter().find(|p| p.entry.name == name).unwrap().size;
+        let shape = |name: &str| size(name).x / size(name).y;
+        assert!((shape("p000.png") - 64.0 / 48.0).abs() < 1e-3 && size("p000.png").x < 0.6);
+        assert!((shape("p001.png") - 0.6).abs() < 1e-3 && size("p001.png").y < PICTURE_MAX_H);
+        assert!((shape("p002.png") - 4.0).abs() < 1e-3 && size("p002.png").x > UNIT_W);
+        assert!(size("p003.png").x < 0.5 && size("p003.png").x == size("p003.png").y);
+        assert!((size("p004.png").y - PICTURE_MAX_H).abs() < 1e-3 && size("p004.png").x > UNIT_W);
+        // A rotunda with many pictures has floors, not just a long wall:
+        // the stairs keep clear of the entrance and of the pictures.
+        let l = gallery(100, 0, 0);
+        let round = l.round.as_ref().unwrap();
+        assert!(l.floors > 1 && l.floors <= MAX_GROWN_FLOORS && round.radius >= TALL_MIN_R, "{} floors", l.floors);
+        let (low, high) = round.stairs.unwrap();
+        assert!(low > -std::f32::consts::PI + 0.1 && high < -std::f32::consts::FRAC_PI_2);
+        assert!(l.pictures.iter().any(|p| p.floor() > 0));
+        for p in &l.pictures {
+            let off = p.place.pos - round.centre;
+            let bearing = off.x.atan2(-off.z);
+            let on_wall = off.xz().length() > round.radius - 1.0;
+            assert!(!on_wall || bearing < low || bearing > high, "picture in the stairwell");
+        }
+        assert_eq!(gallery(25, 0, 0).floors, 1);
+        // In a rotunda too, where the wall is flat behind them.
+        let l = gallery(25, 0, 0);
+        let round = l.round.as_ref().unwrap();
+        let wide: Vec<_> = l.pictures.iter().filter(|p| p.size.x > UNIT_W).collect();
+        assert!(wide.len() >= 5, "{} wide pictures", wide.len());
+        for p in wide {
+            let on_wall = round.facets.iter().any(|f| {
+                let at = round.facet_frame(f).to_local(p.place.pos);
+                at.z.abs() < 1e-3 && at.x.abs() + p.size.x / 2.0 + PICTURE_FRAME < round.chord(f).0
+            });
+            let off = (p.place.pos - round.centre).xz().length();
+            assert!(on_wall || off < round.radius - 1.0, "wide picture across a bend of the wall");
+        }
+
+        // Where the bookcases leave the walls too little room, the rest
+        // are on stands where freestanding bookcases could be, then on
+        // the walls of the galleries.
+        let entry = gallery(1, 0, 0).pictures[0].entry.clone();
+        let small = (entry.clone(), (64, 48));
+        let at = |x: f32, y: f32| Place::new(Vec3::new(x, y, 0.0), 0);
+        let free = [
+            (UnitKind::Wall, at(0.0, 0.0)),
+            (UnitKind::Freestanding, at(2.0, 0.0)),
+            (UnitKind::Wall, at(4.0, FLOOR_H)),
+            (UnitKind::Wall, at(6.0, 0.0)),
+            (UnitKind::Freestanding, at(8.0, 0.0)),
+        ];
+        let tiers = picture_tiers(&free, &[], false);
+        for (n, on_stands, stands, upstairs) in [(1, 0, 0, 0), (2, 0, 0, 0), (3, 1, 1, 0), (5, 3, 2, 0), (6, 4, 2, 0), (7, 4, 2, 1)] {
+            let pictures = vec![small.clone(); n];
+            let hung = hang_pictures(&pictures, &tiers).unwrap();
+            assert_eq!(hung.len(), n);
+            assert!(hung.iter().all(|spots| spots.len() == 1));
+            assert_eq!(hung.iter().filter(|spots| spots[0].stand.is_some()).count(), on_stands, "{n}");
+            assert_eq!(stands_of(&hung).len(), stands, "{n}");
+            assert_eq!(hung.iter().filter(|spots| flat_picture(&small, spots).floor() == 1).count(), upstairs, "{n}");
+        }
+        assert!(hang_pictures(&vec![small; 8], &tiers).is_none());
+
+        // Large pictures take up what is free beside them, in the middle
+        // of it, but leave each other room; there is room for each to
+        // have two bookcases' worth.
+        let large = (entry, (3000, 1000));
+        assert_eq!(wanted_span(large.1), 3);
+        let row = |n: usize| -> Vec<_> { (0..n).map(|i| (UnitKind::Wall, at(i as f32 * UNIT_W, 0.0))).collect() };
+        let hang = |slots: usize, n: usize| {
+            let pictures = vec![large.clone(); n];
+            hang_pictures(&pictures, &picture_tiers(&row(slots), &[], false))
+                .map(|hung| hung.iter().map(|spots| flat_picture(&large, spots)).collect::<Vec<_>>())
+        };
+        let one = &hang(3, 1).unwrap()[0];
+        assert!((one.place.pos.x - UNIT_W).abs() < 1e-4 && (one.size.x - (3.0 * UNIT_W - PICTURE_MARGIN)).abs() < 1e-4);
+        let two = hang(4, 2).unwrap();
+        assert!(two.iter().all(|p| (p.size.x - (2.0 * UNIT_W - PICTURE_MARGIN)).abs() < 1e-4));
+        assert!((two[0].place.pos.x - 0.5 * UNIT_W).abs() < 1e-4 && (two[1].place.pos.x - 2.5 * UNIT_W).abs() < 1e-4);
+        assert!(hang(3, 2).is_none());
+        // Not across a gap in the wall.
+        let mut apart = row(2);
+        apart[1].1.pos.x += 0.5;
+        let hung = hang_pictures(std::slice::from_ref(&large), &picture_tiers(&apart, &[], false)).unwrap();
+        assert_eq!(hung[0].len(), 1);
+    }
+
+    /// A file that is an image by its name alone stays a book, and a
+    /// small folder with an image in it is a room, not a bookcase.
+    #[test]
+    fn only_real_images_hang_and_their_folders_are_rooms() {
+        let root = std::env::temp_dir().join(format!("fv3d-fakes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("icons")).unwrap();
+        std::fs::create_dir_all(root.join("notes")).unwrap();
+        std::fs::write(root.join("fake.png"), "not an image").unwrap();
+        std::fs::write(root.join("notes/a.txt"), "x").unwrap();
+        image::RgbaImage::new(8, 8).save(root.join("icons/a.png")).unwrap();
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert!(l.pictures.is_empty());
+        assert!(l.books.iter().any(|b| b.entry.name == "fake.png"));
+        assert_eq!(l.doors.iter().map(|d| d.entry.name.as_str()).collect::<Vec<_>>(), ["icons"]);
+        assert_eq!(l.shelf_dirs, 1);
     }
 
     /// The corners of a bookcase's footprint and its middle.

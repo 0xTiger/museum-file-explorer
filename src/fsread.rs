@@ -283,6 +283,12 @@ pub fn is_image(name: &str) -> bool {
     )
 }
 
+/// Width and height in pixels of the image file at `path`, read from its
+/// header alone; `None` if it isn't an image we can show.
+pub fn image_size(path: &Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
+}
+
 /// Audio files larger than this are not played.
 pub const MAX_AUDIO_BYTES: u64 = 512 * 1024 * 1024;
 
