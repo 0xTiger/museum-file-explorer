@@ -794,12 +794,19 @@ fn scroll_preview(
 
 fn update_preview_image(
     view: Res<ImagePreview>,
+    time: Res<Time>,
     image: Single<(&mut ImageNode, &mut Node), With<PreviewImage>>,
 ) {
+    let (mut node_image, mut node) = image.into_inner();
+    // An animation moves on to the frame it is time for; of other images
+    // all is shown.
+    let rect = view.reel.as_ref().map(|reel| reel.rect(reel.frame_at(time.elapsed_secs())));
+    if node_image.rect != rect {
+        node_image.rect = rect;
+    }
     if !view.is_changed() {
         return;
     }
-    let (mut node_image, mut node) = image.into_inner();
     match &view.shown {
         Some((handle, size)) => {
             node_image.image = handle.clone();

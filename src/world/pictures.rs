@@ -5,13 +5,17 @@
 //! background, read-only), which is done only for the pictures of the room
 //! the player is in and those nearby, the nearest first. The images go
 //! with the room when it is despawned.
+//!
+//! An animated GIF plays on its canvas. Its frames are in one image, side
+//! by side in a grid (see [`Film`]), and the canvas's material is moved
+//! from one to the next: nothing is uploaded while it plays.
 
 use bevy::image::ImageSampler;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, poll_once};
 
 use super::*;
-use crate::imageview;
+use crate::imageview::{self, MAX_FRAME, Reel};
 
 /// Images are downscaled to fit in this many pixels before upload: those
 /// of pictures larger than `LARGE` metres either way, and of the others.
@@ -49,7 +53,23 @@ pub(super) struct Asked;
 
 /// The images being decoded, and the canvases they are for.
 #[derive(Resource, Default)]
-pub(super) struct Loads(Vec<(Entity, Task<Option<Image>>)>);
+pub(super) struct Loads(Vec<(Entity, Task<Option<Loaded>>)>);
+
+/// What an image file was decoded to: a texture and, if it is animated,
+/// how the frames are laid out in it.
+pub(super) struct Loaded {
+    image: Image,
+    reel: Option<Reel>,
+}
+
+/// On a canvas that shows an animation: its frames, which of them is
+/// showing, and the material that shows it.
+#[derive(Component)]
+pub(super) struct Film {
+    reel: Reel,
+    frame: usize,
+    material: Mat,
+}
 
 /// A square metre facing +z, its middle on the origin, with all of a
 /// texture on it: every canvas is this, stretched.
@@ -113,10 +133,8 @@ pub(super) fn spawn(commands: &mut Commands, assets: &Assets3d, l: &RoomLayout, 
     });
 }
 
-/// Reads and decodes the image at `path`, as a texture: opaque, since the
-/// canvas is.
-fn decode(path: PathBuf, pixels: u32) -> Option<Image> {
-    let (mut rgba, original) = imageview::load_rgba(&path, pixels).ok()?;
+/// Makes an image opaque, as the canvas is.
+fn flatten(rgba: &mut image::RgbaImage) {
     for pixel in rgba.pixels_mut() {
         let alpha = pixel[3] as f32 / 255.0;
         for (c, ground) in GROUND.iter().enumerate() {
@@ -124,6 +142,9 @@ fn decode(path: PathBuf, pixels: u32) -> Option<Image> {
         }
         pixel[3] = 255;
     }
+}
+
+fn texture(rgba: image::RgbaImage, crisp: bool) -> Image {
     let (width, height) = rgba.dimensions();
     let mut image = Image::new(
         Extent3d { width, height, depth_or_array_layers: 1 },
@@ -132,10 +153,47 @@ fn decode(path: PathBuf, pixels: u32) -> Option<Image> {
         TextureFormat::Rgba8UnormSrgb,
         RenderAssetUsages::RENDER_WORLD,
     );
-    if original.max_element() < CRISP_BELOW {
+    if crisp {
         image.sampler = ImageSampler::nearest();
     }
-    Some(image)
+    image
+}
+
+/// Reads and decodes the image at `path`, as a texture of at most `pixels`
+/// pixels either way (or as many frames, if it is animated).
+fn decode(path: PathBuf, pixels: u32) -> Option<Loaded> {
+    let bytes = fsread::read_limited(&path, fsread::MAX_IMAGE_BYTES).ok()?;
+    if image::guess_format(&bytes).ok() == Some(image::ImageFormat::Gif)
+        && let Some(film) = decode_frames(&bytes, pixels.min(MAX_FRAME))
+    {
+        return Some(film);
+    }
+    let (mut rgba, original) = imageview::decode_rgba(&bytes, pixels).ok()?;
+    flatten(&mut rgba);
+    Some(Loaded { image: texture(rgba, original.max_element() < CRISP_BELOW), reel: None })
+}
+
+/// The frames of the GIF in `bytes`, each at most `pixels` pixels either
+/// way, in one image. `None` if it isn't animated.
+fn decode_frames(bytes: &[u8], pixels: u32) -> Option<Loaded> {
+    let (mut sheet, reel, original) = imageview::decode_frames(bytes, pixels)?;
+    flatten(&mut sheet);
+    Some(Loaded { image: texture(sheet, original.max_element() < CRISP_BELOW), reel: Some(reel) })
+}
+
+/// Moves the canvases that show animations on to the frame it is time
+/// for. All that show the same animation are in step.
+pub(super) fn animate(time: Res<Time>, mut films: Query<&mut Film>, mut materials: ResMut<Assets<RoomMaterial>>) {
+    for mut film in &mut films {
+        let frame = film.reel.frame_at(time.elapsed_secs());
+        if frame == film.frame {
+            continue;
+        }
+        film.frame = frame;
+        if let Some(mut material) = materials.get_mut(&film.material) {
+            material.base.uv_transform = film.reel.uv(frame);
+        }
+    }
 }
 
 /// Puts the images that have been decoded on their canvases, and starts
@@ -153,20 +211,25 @@ pub(super) fn load(
     shadows: Res<ShadowMaps>,
 ) {
     loads.0.retain_mut(|(canvas, task)| {
-        let Some(image) = block_on(poll_once(task)) else {
+        let Some(loaded) = block_on(poll_once(task)) else {
             return true;
         };
         // What can't be shown stays blank. The canvas may be gone by now.
-        if let Some(image) = image {
+        if let Some(Loaded { image, reel }) = loaded {
             let material = materials.add(RoomMaterial {
                 base: StandardMaterial {
                     base_color_texture: Some(images.add(image)),
                     perceptual_roughness: 0.9,
+                    uv_transform: reel.as_ref().map_or(default(), |reel| reel.uv(0)),
                     ..default()
                 },
                 extension: PortalClip { windows: windows.buffer.clone(), shadows: shadows.buffer.clone() },
             });
-            commands.entity(*canvas).try_insert(MeshMaterial3d(material));
+            let mut canvas = commands.entity(*canvas);
+            canvas.try_insert(MeshMaterial3d(material.clone()));
+            if let Some(reel) = reel {
+                canvas.try_insert(Film { reel, frame: 0, material });
+            }
         }
         false
     });
@@ -188,5 +251,61 @@ pub(super) fn load(
         let (path, pixels) = (canvas.path.clone(), canvas.pixels);
         loads.0.push((entity, AsyncComputeTaskPool::get().spawn(async move { decode(path, pixels) })));
         commands.entity(entity).try_insert(Asked);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::imageview::{DEFAULT_DELAY, MAX_FRAMES};
+
+    /// A GIF of `frames` frames, each `delay_ms` long, the first red and
+    /// the others blue.
+    fn gif(frames: usize, delay_ms: u32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut bytes);
+        for i in 0..frames {
+            let colour = if i == 0 { [255, 0, 0, 255] } else { [0, 0, 255, 255] };
+            let picture = image::RgbaImage::from_pixel(40, 20, image::Rgba(colour));
+            let delay = image::Delay::from_numer_denom_ms(delay_ms, 1);
+            encoder.encode_frame(image::Frame::from_parts(picture, 0, 0, delay)).unwrap();
+        }
+        drop(encoder);
+        bytes
+    }
+
+    /// An animated GIF's frames are laid out in a grid, in order, each
+    /// with its time; a still one is an image like any other.
+    #[test]
+    fn animated_gifs_become_reels() {
+        assert!(decode_frames(&gif(1, 100), 320).is_none());
+        let Loaded { image, reel } = decode_frames(&gif(5, 200), 320).unwrap();
+        let reel = reel.unwrap();
+        assert_eq!((reel.columns, reel.rows, reel.cell), (3, 2, UVec2::new(40, 20)));
+        assert_eq!((image.width(), image.height()), (120, 40));
+        assert!(reel.ends.iter().zip([0.2, 0.4, 0.6, 0.8, 1.0]).all(|(a, b)| (a - b).abs() < 1e-4));
+        // The first cell is the red frame, the others blue.
+        let data = image.data.as_ref().unwrap();
+        let pixel = |x: usize, y: usize| &data[(y * 120 + x) * 4..][..3];
+        assert!(pixel(5, 5)[0] > 200 && pixel(45, 5)[2] > 200 && pixel(45, 25)[2] > 200);
+        // Round and round.
+        for (secs, frame) in [(0.0, 0), (0.19, 0), (0.21, 1), (0.99, 4), (1.01, 0), (2.45, 2)] {
+            assert_eq!(reel.frame_at(secs), frame, "{secs}");
+        }
+        // Each frame's part of the image is inside its cell.
+        for frame in 0..5 {
+            let uv = reel.uv(frame);
+            let (lo, hi) = (uv.transform_point2(Vec2::ZERO), uv.transform_point2(Vec2::ONE));
+            let cell = Vec2::new((frame % 3) as f32 / 3.0, (frame / 3) as f32 / 2.0);
+            assert!(lo.cmpgt(cell).all() && hi.cmplt(cell + Vec2::new(1.0 / 3.0, 0.5)).all());
+        }
+        // Frames are downscaled, and too many are thinned out, keeping
+        // the time the whole takes; no delay means a tenth of a second.
+        let Loaded { image, reel } = decode_frames(&gif(MAX_FRAMES + 20, 0), 10).unwrap();
+        let reel = reel.unwrap();
+        assert_eq!(reel.cell, UVec2::new(10, 5));
+        assert_eq!(reel.ends.len(), (MAX_FRAMES + 20).div_ceil(2));
+        assert!((reel.ends.last().unwrap() - (MAX_FRAMES + 20) as f32 * DEFAULT_DELAY).abs() < 1e-2);
+        assert_eq!(image.width(), reel.columns * 10);
     }
 }

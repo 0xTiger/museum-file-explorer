@@ -204,6 +204,7 @@ impl Plugin for WorldPlugin {
                     animate_fires,
                     htop::update,
                     pictures::load.after(stream_rooms),
+                    pictures::animate,
                 )
                     .in_set(WorldSystems),
             );
