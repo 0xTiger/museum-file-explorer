@@ -26,6 +26,8 @@ pub const CUBE: f32 = 0.4;
 /// A cube rolls on while the cell it is on is at least this many cubes
 /// higher than the lowest one beside it.
 const STEEP: i32 = 3;
+/// The spotlights on a heap hang at whole numbers of this angle round it.
+pub const SPOT_STEP: f32 = std::f32::consts::TAU / 12.0;
 /// The player is kept out of the heap even where it is lower than this.
 const SOLID_H: f32 = 1.0;
 
@@ -131,7 +133,8 @@ impl Heap {
 
     /// Puts the heap into the room `l` with its middle at `centre`: the
     /// cubes that can be seen, what the player reads on looking at them,
-    /// and what keeps the player out. `spots` spotlights are on it.
+    /// and what keeps the player out. `spots` spotlights are on it, here
+    /// and there round it: where depends on the repository's path alone.
     pub fn place(&self, l: &mut RoomLayout, stats: &Stats, centre: Vec3, spots: usize) {
         let hall = l.path.join(gitlog::ROOM_NAME);
         let taken: HashSet<IVec3> = self.cells.iter().copied().collect();
@@ -213,6 +216,19 @@ impl Heap {
         if let Some(done) = run {
             close(done);
         }
+        let seed = l.path.to_string_lossy();
+        let places = (std::f32::consts::TAU / SPOT_STEP).round() as usize;
+        let mut steps: Vec<usize> = Vec::new();
+        for salt in 60.. {
+            if steps.len() >= spots.min(places) {
+                break;
+            }
+            let step = ((hash01(&seed, salt) * places as f32) as usize).min(places - 1);
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
+        }
+        let spots = steps.into_iter().map(|step| step as f32 * SPOT_STEP).collect();
         l.pile = Some(Pile { centre, radius: self.radius, height: self.height, solids, spots });
     }
 }

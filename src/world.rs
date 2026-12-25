@@ -35,13 +35,15 @@
 //! The lamps and fires are not light entities: `portal_clip.wesl` lights
 //! each room's geometry by that room's own lamps, so light doesn't pass
 //! through walls into other rooms, and costs the same however many rooms
-//! are in view.
+//! are in view. Only the spotlights on a repository's pile of commits are
+//! (see `Spot`), for the shadows they cast.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, MeshTag, PrimitiveTopology};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
@@ -99,8 +101,8 @@ const MAX_EDGES: usize = 11;
 /// `vec4`s per cell for its lights in the shader's buffer, after its window:
 /// two rows of lamps (first lamp and count, step to the next and which lamp
 /// blinks), a fire (position and phase, whether there is one) and two rings
-/// of lights (see [`RingLight::rows`]).
-const LIGHT_ROWS: usize = 12;
+/// of lamps (see [`RingLight::rows`]).
+const LIGHT_ROWS: usize = 10;
 /// `vec4`s per cell in the shader's buffer: its window (a header and the
 /// edges) and its lights. Must match `portal_clip.wesl`.
 const SLOT_STRIDE: usize = MAX_EDGES + 1 + LIGHT_ROWS;
@@ -133,10 +135,6 @@ struct PortalClip {
 impl MaterialExtension for PortalClip {
     fn fragment_shader() -> ShaderRef {
         "embedded://museum_file_explorer/portal_clip.wesl".into()
-    }
-
-    fn enable_shadows() -> bool {
-        false
     }
 }
 
@@ -207,9 +205,8 @@ struct Spawned {
     /// The room's fire, likewise: its position and flicker phase, and
     /// whether there is one.
     fire: [[f32; 4]; 2],
-    /// The room's rings of lights, likewise: its lamps, if they hang in a
-    /// ring, and the spotlights on its pile of commits.
-    rings: [[[f32; 4]; 3]; 2],
+    /// The room's lamps, likewise, if they hang in a ring.
+    ring: [[f32; 4]; 2],
     /// Window slots of the room's and corridor's meshes (`MeshTag`).
     room_slot: u32,
     corridor_slot: u32,
@@ -948,7 +945,7 @@ fn cull_rooms(
     // The windows and lights for the shader. The cell the camera is in
     // isn't clipped.
     let mut data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
-    let mut write = |slot: u32, cell: Cell, lights: [[[f32; 4]; 2]; 3], rings: [[[f32; 4]; 3]; 2]| {
+    let mut write = |slot: u32, cell: Cell, lights: [[[f32; 4]; 2]; 3], rings: [[[f32; 4]; 2]; 2]| {
         let lights: Vec<[f32; 4]> = lights.into_iter().flatten().chain(rings.into_iter().flatten()).collect();
         if slot == 0 {
             return;
@@ -961,12 +958,12 @@ fn cull_rooms(
     };
     const NONE: [[f32; 4]; 2] = [[0.0; 4]; 2];
     for (path, s) in &explorer.spawned {
-        write(s.room_slot, Cell::Room(path.clone()), [s.lamps, NONE, s.fire], s.rings);
+        write(s.room_slot, Cell::Room(path.clone()), [s.lamps, NONE, s.fire], [s.ring, NONE]);
         // A corridor is lit from both ends: by its room's lamps and by
         // the parent's.
         let parent = path.parent().and_then(|p| explorer.spawned.get(p));
-        let (lamps, ring) = parent.map_or((NONE, [[0.0; 4]; 3]), |p| (p.lamps, p.rings[0]));
-        write(s.corridor_slot, Cell::Corridor(path.clone()), [s.lamps, lamps, NONE], [s.rings[0], ring]);
+        let (lamps, ring) = parent.map_or((NONE, NONE), |p| (p.lamps, p.ring));
+        write(s.corridor_slot, Cell::Corridor(path.clone()), [s.lamps, lamps, NONE], [s.ring, ring]);
     }
     if data != clip.data
         && let Some(mut buffer) = buffers.get_mut(&clip.buffer)
@@ -1141,9 +1138,14 @@ struct Builder {
     /// Flat faces that aren't sides of boxes.
     quads: Vec<(Quad, Mat)>,
     solids: Vec<Obb>,
+    /// Boxes that cast shadows in the light of the spotlights, and whether
+    /// `block` currently adds to them.
+    casters: Vec<(Transform, Mat)>,
+    casting: bool,
     /// The room's lamps, if they hang in a ring, and the spotlights on its
     /// pile of commits.
-    rings: [Option<RingLight>; 2],
+    ring: Option<RingLight>,
+    spots: Vec<Spot>,
     labels: Vec<(Vec3, String, LabelStyle)>,
     /// Where the fireplace's light goes, if the room has one.
     fire: Option<Vec3>,
@@ -1156,14 +1158,24 @@ struct Builder {
 }
 
 impl Builder {
+    /// What `block` currently adds to.
+    fn target(&mut self) -> &mut Vec<(Transform, Mat)> {
+        if self.casting {
+            &mut self.casters
+        } else if self.in_corridor {
+            &mut self.corridor
+        } else {
+            &mut self.meshes
+        }
+    }
+
     /// Adds a box given by room-local min/max corners.
     fn block(&mut self, min: Vec3, max: Vec3, mat: &Mat, solid: bool) {
         let size = max - min;
         if size.min_element() <= 0.0 {
             return;
         }
-        let target = if self.in_corridor { &mut self.corridor } else { &mut self.meshes };
-        target.push((
+        self.target().push((
             Transform::from_translation((min + max) / 2.0).with_scale(size),
             mat.clone(),
         ));
@@ -1184,8 +1196,7 @@ impl Builder {
         if size.min_element() <= 0.0 {
             return;
         }
-        let target = if self.in_corridor { &mut self.corridor } else { &mut self.meshes };
-        target.push((
+        self.target().push((
             Transform::from_translation(frame.apply((min + max) / 2.0))
                 .with_rotation(frame.rotation())
                 .with_scale(size),
@@ -1475,7 +1486,10 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         corridor_arches: Vec::new(),
         quads: Vec::new(),
         solids: Vec::new(),
-        rings: [None; 2],
+        casters: Vec::new(),
+        casting: false,
+        ring: None,
+        spots: Vec::new(),
         labels: Vec::new(),
         fire: None,
         blink: None,
@@ -1504,9 +1518,11 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     if let Some(shape) = &l.round {
         rotunda::shell(&mut b, assets, l, shape, floors);
     }
+    b.casting = true;
     for statue in &l.statues {
         rotunda::statue(&mut b, assets, statue);
     }
+    b.casting = false;
     if let Some(pile) = &l.pile {
         for &(min, max) in &pile.solids {
             b.solids.push(place.boxed(min, max));
@@ -1852,7 +1868,9 @@ fn spawn_room(
         corridor_arches,
         quads,
         solids,
-        rings,
+        casters,
+        ring,
+        spots,
         labels,
         fire,
         blink,
@@ -1924,7 +1942,7 @@ fn spawn_room(
     }
 
     type Faces = (Vec<(Arch, Mat)>, Vec<(Quad, Mat)>);
-    let mut spawn_meshes = |mut groups: Groups, (arches, quads): Faces, painted: (&[Prism], &[Face]), slot: u32| {
+    let mut spawn_meshes = |mut groups: Groups, (arches, quads): Faces, painted: (&[Prism], &[Face]), slot: u32, casts: bool| {
         // Arches and other faces go into the mesh of their material's
         // boxes, prisms and coloured faces into that of the painted ones.
         let (prisms, faces) = painted;
@@ -1958,17 +1976,42 @@ fn spawn_room(
                             buf.quad(face.corners, [face.normal; 4], uvs, face.color.to_linear().to_f32_array());
                         }
                     }
-                    p.spawn((
+                    let mut mesh = p.spawn((
                         Mesh3d(mesh_assets.add(buf.finish())),
                         MeshMaterial3d(mat),
                         MeshTag::new(slot),
                     ));
+                    if !casts {
+                        mesh.insert(NotShadowCaster);
+                    }
                 }
             })
             .id()
     };
-    let meshes = spawn_meshes(groups, (arches, quads), (&l.prisms, &l.faces), room_slot);
-    let corridor = spawn_meshes(group_by_material(corridor), (corridor_arches, Vec::new()), (&[], &[]), corridor_slot);
+    let none = || (Vec::new(), Vec::new());
+    let meshes = spawn_meshes(groups, (arches, quads), (&l.prisms, &[]), room_slot, false);
+    let corridor = spawn_meshes(group_by_material(corridor), (corridor_arches, Vec::new()), (&[], &[]), corridor_slot, false);
+    // The pile of commits and the statues round it cast shadows in the
+    // light of the spotlights, which are real lights (see `Spot`). Both
+    // are shown and hidden with the rest of the room.
+    let casters = spawn_meshes(group_by_material(casters), none(), (&[], &l.faces), room_slot, true);
+    commands.entity(casters).insert(ChildOf(meshes));
+    commands.entity(meshes).with_children(|p| {
+        for spot in &spots {
+            p.spawn((
+                SpotLight {
+                    color: Color::srgb(1.0, 0.92, 0.78),
+                    intensity: spot.lumens,
+                    range: spot.range,
+                    inner_angle: spot.inner,
+                    outer_angle: spot.outer,
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                Transform::from_translation(spot.at).looking_at(spot.target, Vec3::Y),
+            ));
+        }
+    });
     // The moving parts of the fire, each an entity of its own (see
     // `animate_fires`).
     commands.entity(meshes).with_children(|p| {
@@ -1978,6 +2021,7 @@ fn spawn_room(
                 Mesh3d(assets.tongue.clone()),
                 MeshMaterial3d(mat.clone()),
                 MeshTag::new(room_slot),
+                NotShadowCaster,
                 Transform::from_translation(flame.base),
                 flame,
             ));
@@ -1989,6 +2033,7 @@ fn spawn_room(
                 Mesh3d(assets.tongue.clone()),
                 MeshMaterial3d(mat.clone()),
                 MeshTag::new(room_slot),
+                NotShadowCaster,
                 Transform::from_scale(Vec3::ZERO),
                 Lick {
                     from: licks.unwrap(),
@@ -2001,6 +2046,7 @@ fn spawn_room(
                 Mesh3d(assets.puff.clone()),
                 MeshMaterial3d(assets.smoke.clone()),
                 MeshTag::new(room_slot),
+                NotShadowCaster,
                 Transform::from_scale(Vec3::ZERO),
                 SmokePuff {
                     smoke: smoke.unwrap(),
@@ -2021,7 +2067,7 @@ fn spawn_room(
             ]
         }
     };
-    let rings = rings.map(|ring| ring.map_or([[0.0; 4]; 3], |ring| ring.rows(place)));
+    let ring = ring.map_or([[0.0; 4]; 2], |ring| ring.rows(place));
     let fire = fire.map_or([[0.0; 4]; 2], |at| {
         // A phase, so neighbouring fires don't flicker in step.
         let phase = at.z * 1.37 + place.pos.x * 0.71;
@@ -2127,7 +2173,7 @@ fn spawn_room(
         corridor,
         lamps,
         fire,
-        rings,
+        ring,
         room_slot,
         corridor_slot,
     }
@@ -2165,8 +2211,23 @@ struct Quad {
     normals: [Vec3; 4],
 }
 
-/// Lights evenly spaced round a ring, in room space: a round room's lamps,
-/// or the spotlights on its pile of commits.
+/// A spotlight on a pile of commits, in room space. Unlike all other
+/// lights (which the shader works out for itself, see the module docs),
+/// these are lights as Bevy has them, so that the pile and the statues
+/// cast shadows in them. Their light is not kept to their own room, but
+/// falls on little else: they are aimed at the pile, and no wider.
+#[derive(Clone, Copy, Debug)]
+struct Spot {
+    at: Vec3,
+    target: Vec3,
+    /// Angles from its axis at which its light is still full, and ends.
+    inner: f32,
+    outer: f32,
+    lumens: f32,
+    range: f32,
+}
+
+/// Lamps evenly spaced round a ring, in room space: a round room's.
 #[derive(Clone, Copy, Debug)]
 struct RingLight {
     /// Middle of the ring, on the floor.
@@ -2177,10 +2238,6 @@ struct RingLight {
     height: f32,
     /// Bearing of the first light.
     first: f32,
-    /// For spotlights: the height above `centre` they are aimed at, the
-    /// cosines of the angles from their axis at which their light ends
-    /// and at which it is full, and how bright they are.
-    spot: Option<[f32; 4]>,
 }
 
 impl RingLight {
@@ -2191,16 +2248,14 @@ impl RingLight {
     }
 
     /// The ring as in the shader's buffer, for a room at `place`: its
-    /// centre in world space and the number of lights; its radius and
-    /// height, the angle of the first light from +x towards +z, and whether
-    /// they are spotlights; and what `spot` says of those.
-    fn rows(&self, place: Place) -> [[f32; 4]; 3] {
+    /// centre in world space and the number of lights; and its radius and
+    /// height, and the angle of the first light from +x towards +z.
+    fn rows(&self, place: Place) -> [[f32; 4]; 2] {
         let c = place.apply(self.centre);
         let to_first = place.rotate(bearing_dir(self.first));
         [
             [c.x, c.y, c.z, self.count as f32],
-            [self.radius, self.height, to_first.z.atan2(to_first.x), self.spot.is_some() as u8 as f32],
-            self.spot.unwrap_or_default(),
+            [self.radius, self.height, to_first.z.atan2(to_first.x), 0.0],
         ]
     }
 }
@@ -3153,7 +3208,20 @@ mod tests {
             let Some(l) = layout::tests::repo_room(300, 3, 100, rooms) else { return };
             let shape = l.round.as_ref().expect("not round");
             let (b, lights) = build_room(&test_assets(), &l, Place::IDENTITY, l.floors);
-            assert!(lights.is_empty() && b.rings.iter().all(Option::is_some));
+            assert!(lights.is_empty() && b.ring.is_some());
+            // The spotlights hang over the floor around the pile, under the
+            // dome, and are aimed at the pile; it and the statues cast
+            // shadows, nothing else does.
+            let pile = l.pile.as_ref().unwrap();
+            assert_eq!(b.spots.len(), pile.spots.len());
+            for s in &b.spots {
+                let off = (s.at - pile.centre).xz().length();
+                assert!(off > pile.radius + 1.0 && off < shape.radius - 1.0 && s.at.y < l.ceiling(l.floors));
+                assert!((s.target - pile.centre).xz().length() < 1e-4 && s.target.y <= pile.height);
+                assert!(s.inner < s.outer && s.outer < std::f32::consts::FRAC_PI_2 && s.lumens > 0.0);
+                assert!(s.range > s.at.distance(s.target) + pile.radius);
+            }
+            assert!(!b.casters.is_empty() && b.casters.len() < b.meshes.len());
             let finite = |tf: &Transform| tf.translation.is_finite() && tf.scale.is_finite() && tf.rotation.is_finite();
             assert!(b.meshes.iter().chain(&b.corridor).all(|(tf, _)| finite(tf)));
             assert!(b.quads.iter().all(|(q, _)| q.corners.iter().chain(&q.normals).all(|v| v.is_finite())));
@@ -3200,9 +3268,9 @@ mod tests {
     /// in world space, takes them to be.
     #[test]
     fn ring_lights_are_placed_as_the_shader_has_them() {
-        let ring = RingLight { centre: Vec3::new(1.0, 0.0, -9.0), count: 6, radius: 4.0, height: 5.0, first: 0.4, spot: None };
+        let ring = RingLight { centre: Vec3::new(1.0, 0.0, -9.0), count: 6, radius: 4.0, height: 5.0, first: 0.4 };
         for place in [Place::IDENTITY, Place::new(Vec3::new(3.0, 4.8, 2.0), 3), Place::turned(Vec3::new(-7.0, 0.0, 1.0), 1.1)] {
-            let [c, shape, _] = ring.rows(place);
+            let [c, shape] = ring.rows(place);
             assert_eq!(c[3], 6.0);
             for i in 0..ring.count {
                 let angle = shape[2] + i as f32 * std::f32::consts::TAU / 6.0;

@@ -605,8 +605,8 @@ pub struct Pile {
     pub height: f32,
     /// Boxes (local) that keep the player out of it.
     pub solids: Vec<(Vec3, Vec3)>,
-    /// Spotlights on it.
-    pub spots: usize,
+    /// Bearings from it of the spotlights on it.
+    pub spots: Vec<f32>,
 }
 
 /// A statue of one of a repository's authors.
@@ -1677,9 +1677,9 @@ fn round_room(
         ..common
     };
     let spots = match size {
-        gitlog::RepoSize::Massive => 8,
-        gitlog::RepoSize::Large => 6,
-        _ => 4,
+        gitlog::RepoSize::Massive => 4,
+        gitlog::RepoSize::Large => 3,
+        _ => 2,
     };
     heap.place(&mut l, stats, centre, spots);
 
@@ -2253,7 +2253,15 @@ pub mod tests {
             assert!(l.doors[0].arched && l.doors[0].entry.name == gitlog::ROOM_NAME, "{case}");
             assert_eq!(l.doors.len(), 1);
             let pile = l.pile.as_ref().expect("no pile");
-            assert_eq!(pile.spots > 0, round, "{case}");
+            // A few spotlights, each a whole number of steps round the
+            // pile, no two in one place.
+            assert_eq!(!pile.spots.is_empty(), round, "{case}");
+            assert!(pile.spots.len() <= 4);
+            for (i, s) in pile.spots.iter().enumerate() {
+                let steps = s / crate::pile::SPOT_STEP;
+                assert!((steps - steps.round()).abs() < 1e-3 && (0.0..2.0 * PI).contains(s), "{case}: spotlight at {s}");
+                assert!(pile.spots[..i].iter().all(|o| (o - s).abs() > 0.1), "{case}: two spotlights in one place");
+            }
             assert_eq!(!l.statues.is_empty(), round, "{case}");
             assert!(commits == 0 || !l.marks.is_empty());
             // Each cube that shows has a face or more, none of them twice.

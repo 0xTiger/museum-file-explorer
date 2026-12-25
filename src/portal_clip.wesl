@@ -10,11 +10,11 @@
 // - two rows of lamps, each as (first lamp, count) and (step to the next,
 //   one more than the number of the lamp that blinks, or 0);
 // - a fire, as (position, flicker phase) and (x = whether there is one);
-// - two rings of lights, each as (centre on the floor, count), (radius,
-//   height, angle of the first light from +x towards +z, whether they are
-//   spotlights) and, for spotlights, (height above the centre they are
-//   aimed at, cosine of the angle from their axis where their light ends,
-//   cosine of that where it is full, brightness).
+// - two rings of lamps, each as (centre on the floor, count) and (radius,
+//   height, angle of the first lamp from +x towards +z).
+//
+// The spotlights on a pile of commits are not among these: they are lights
+// as Bevy has them, and come with the standard lighting.
 //
 // Slot 0 is never clipped, and has no lights.
 
@@ -32,7 +32,7 @@ import bevy_pbr::render::{
 // Must match `MAX_EDGES`, `LIGHT_ROWS` and `SLOT_STRIDE` in world.rs.
 const MAX_EDGES: u32 = 11u;
 const LIGHTS_AT: u32 = MAX_EDGES + 1u;
-const SLOT_STRIDE: u32 = LIGHTS_AT + 12u;
+const SLOT_STRIDE: u32 = LIGHTS_AT + 10u;
 // Most lights of a ring that are gone through.
 const MAX_RING: i32 = 16;
 
@@ -42,9 +42,6 @@ const LAMP_COLOR: vec3<f32> = vec3(55704.0, 38650.0, 21170.0);
 const LAMP_RANGE: f32 = 16.0;
 const FIRE_COLOR: vec3<f32> = vec3(17507.0, 4592.0, 580.0);
 const FIRE_RANGE: f32 = 9.0;
-// A spotlight's colour, to be multiplied by its brightness, and its range.
-const SPOT_COLOR: vec3<f32> = vec3(1.0, 0.92, 0.78);
-const SPOT_RANGE: f32 = 80.0;
 
 // Vertex alpha of the boxes a glint sweeps across (they are opaque all the
 // same). Must match `GLINT_ALPHA` in layout.rs.
@@ -104,7 +101,7 @@ fn lamp_row(p: vec3<f32>, n: vec3<f32>, row: u32) -> vec3<f32> {
     return light;
 }
 
-// Light from the ring of lights at `row`.
+// Light from the ring of lamps at `row`.
 fn ring_light(p: vec3<f32>, n: vec3<f32>, row: u32) -> vec3<f32> {
     let centre = windows[row];
     let count = min(i32(centre.w), MAX_RING);
@@ -112,19 +109,11 @@ fn ring_light(p: vec3<f32>, n: vec3<f32>, row: u32) -> vec3<f32> {
         return vec3(0.0);
     }
     let shape = windows[row + 1u];
-    let spot = windows[row + 2u];
     var light = vec3(0.0);
     for (var i = 0; i < count; i++) {
         let angle = shape.z + f32(i) * 2.0 * PI / f32(count);
         let at = centre.xyz + vec3(shape.x * cos(angle), shape.y, shape.x * sin(angle));
-        if shape.w > 0.0 {
-            // Only what is within the cone about its axis.
-            let axis = normalize(centre.xyz + vec3(0.0, spot.x, 0.0) - at);
-            let cone = smoothstep(spot.y, spot.z, dot(normalize(p - at), axis));
-            light += point_light(p, n, at, SPOT_COLOR * spot.w, SPOT_RANGE) * cone;
-        } else {
-            light += point_light(p, n, at, LAMP_COLOR, LAMP_RANGE);
-        }
+        light += point_light(p, n, at, LAMP_COLOR, LAMP_RANGE);
     }
     return light;
 }
@@ -136,7 +125,7 @@ fn cell_light(p: vec3<f32>, n: vec3<f32>, slot: u32) -> vec3<f32> {
     }
     let base = slot * SLOT_STRIDE + LIGHTS_AT;
     var light = lamp_row(p, n, base) + lamp_row(p, n, base + 2u)
-        + ring_light(p, n, base + 6u) + ring_light(p, n, base + 9u);
+        + ring_light(p, n, base + 6u) + ring_light(p, n, base + 8u);
     if windows[base + 5u].x > 0.0 {
         let fire = windows[base + 4u];
         // A few incommensurate sines read as an irregular flicker.

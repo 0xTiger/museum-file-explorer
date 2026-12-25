@@ -22,7 +22,7 @@ const MAX_RING_LIGHTS: usize = 16;
 /// How far outside the pile's edge the spotlights hang, and how bright they
 /// are where they are aimed.
 const SPOTS_FROM_PILE: f32 = 3.0;
-const SPOT_LIGHT: f32 = 5000.0;
+const SPOT_LIGHT: f32 = 9000.0;
 
 /// The bearings from `from` to `to` in equal steps, none of them longer
 /// than [`ARC_STEP`] at `radius`.
@@ -123,10 +123,6 @@ pub(super) fn shell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, round: &
             b.quads.push((Quad { corners, normals }, assets.ceiling.clone()));
         }
     }
-    // A light in the top of the dome.
-    let eye = centre + up(top + round.dome);
-    b.block(eye - Vec3::new(0.5, 0.1, 0.5), eye + Vec3::new(0.5, -0.03, 0.5), &assets.lamp, false);
-
     // Door frames, for the subfolders and for the entrance.
     let entrance = l.has_corridor().then(|| (Place::new(Vec3::ZERO, 2), Vec3::Z, l.arched));
     let subfolders = l.doors.iter().filter(|d| d.floor < floors).map(|d| (d.frame(), d.outward, d.arched));
@@ -168,7 +164,6 @@ pub(super) fn shell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, round: &
         radius,
         height: lamp_height,
         first: 0.0,
-        spot: None,
     };
     for i in 0..lamps.count {
         let at = lamps.at(i);
@@ -177,41 +172,42 @@ pub(super) fn shell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, round: &
         let rod = Vec3::new(0.03, 0.0, 0.03);
         b.block(fitting - rod, fitting + rod + up(dome_height(round, top, radius) - fitting.y), &assets.iron, false);
     }
-    b.rings[0] = Some(lamps);
+    b.ring = Some(lamps);
 
-    // Spotlights in the dome, in a ring round the pile and aimed at it.
-    if let Some(pile) = l.pile.as_ref().filter(|p| p.spots > 0) {
+    // Spotlights in the dome, here and there round the pile and aimed at
+    // it.
+    if let Some(pile) = &l.pile {
         let radius = (pile.radius + SPOTS_FROM_PILE).min(round.radius - 2.0);
         let height = dome_height(round, top, radius) - 0.3;
-        let target = pile.height * 0.45;
-        let distance = radius.hypot(height - target);
+        let target = pile.centre + up(pile.height * 0.45);
+        let distance = radius.hypot(height - target.y);
         // Wide enough for all of the pile.
         let angle = ((pile.radius + 0.6) / distance).atan();
-        let spots = RingLight {
-            centre: pile.centre,
-            count: pile.spots.min(MAX_RING_LIGHTS),
-            radius,
-            height,
-            first: TAU / pile.spots as f32 / 2.0,
-            spot: Some([target, (angle * 1.3).cos(), (angle * 0.85).cos(), SPOT_LIGHT * distance * distance]),
-        };
-        for i in 0..spots.count {
-            let at = spots.at(i);
+        for &bearing in &pile.spots {
+            let at = pile.centre + bearing_dir(bearing) * radius + up(height);
             // A can, with the light in its mouth, tipped towards the pile.
-            let aim = (pile.centre + up(target) - at).normalize();
+            let aim = (target - at).normalize();
             let rotation = Quat::from_rotation_arc(Vec3::NEG_Y, aim);
             b.meshes.push((
-                Transform::from_translation(at - aim * 0.12).with_rotation(rotation).with_scale(Vec3::new(0.3, 0.42, 0.3)),
+                Transform::from_translation(at - aim * 0.24).with_rotation(rotation).with_scale(Vec3::new(0.3, 0.42, 0.3)),
                 assets.iron.clone(),
             ));
             b.meshes.push((
-                Transform::from_translation(at + aim * 0.1).with_rotation(rotation).with_scale(Vec3::new(0.22, 0.03, 0.22)),
+                Transform::from_translation(at - aim * 0.02).with_rotation(rotation).with_scale(Vec3::new(0.22, 0.03, 0.22)),
                 assets.lamp.clone(),
             ));
             let rod = Vec3::new(0.02, 0.0, 0.02);
             b.block(at - rod, at + rod + up(0.3), &assets.iron, false);
+            b.spots.push(Spot {
+                at,
+                target,
+                inner: angle * 0.85,
+                outer: (angle * 1.3).min(1.4),
+                // As bright at the pile however far from it.
+                lumens: 4.0 * std::f32::consts::PI * SPOT_LIGHT * distance * distance,
+                range: 3.0 * distance,
+            });
         }
-        b.rings[1] = Some(spots);
     }
 }
 
