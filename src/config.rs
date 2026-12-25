@@ -15,6 +15,7 @@ use bevy::prelude::*;
 const APP_DIR: &str = "museum-file-explorer";
 const FILE_NAME: &str = "config.toml";
 const SHOW_HIDDEN: &str = "show_hidden";
+const EXCLUDE: &str = "exclude";
 
 #[derive(Resource)]
 pub struct Config {
@@ -23,6 +24,11 @@ pub struct Config {
     pub path: Option<PathBuf>,
     /// Whether hidden files and folders are shown.
     pub show_hidden: bool,
+    /// Folders that are not to be read: `exclude` in the file, a list of
+    /// paths, of which one that starts with `~` is in the home directory.
+    /// Their doorways are shut by locked doors, as are those of folders
+    /// that may not be read.
+    pub exclude: Vec<PathBuf>,
     /// What the file says, for the help: as last read or written, or what
     /// it would say if there isn't one yet.
     pub contents: String,
@@ -49,6 +55,36 @@ fn dir() -> Option<PathBuf> {
     Some(base.join(APP_DIR))
 }
 
+/// The paths of an `exclude` list, if it is one. Each is given as it is
+/// written and, where that differs, as it is with its symlinks followed,
+/// since rooms go by the paths walked to them.
+fn excluded_paths(value: &toml::Value) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for item in value.as_array()? {
+        let text = item.as_str()?;
+        let path = match text.strip_prefix('~') {
+            Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+                let rest = rest.trim_start_matches(['/', '\\']);
+                std::env::home_dir().map_or_else(|| PathBuf::from(text), |home| home.join(rest))
+            }
+            _ => PathBuf::from(text),
+        };
+        // An empty or relative path would exclude nothing sensible.
+        if !path.is_absolute() {
+            continue;
+        }
+        // No trailing separator, and so on.
+        let path: PathBuf = path.components().collect();
+        if let Ok(real) = path.canonicalize()
+            && real != path
+        {
+            paths.push(real);
+        }
+        paths.push(path);
+    }
+    Some(paths)
+}
+
 impl Config {
     /// Reads the file, if there is one; otherwise the defaults.
     pub fn load() -> Self {
@@ -59,6 +95,7 @@ impl Config {
         let mut config = Config {
             path,
             show_hidden: false,
+            exclude: Vec::new(),
             contents: String::new(),
             saved: false,
             error: None,
@@ -68,11 +105,18 @@ impl Config {
             Some(Ok(text)) => {
                 config.saved = true;
                 match text.parse::<toml::Table>() {
-                    Ok(table) => match table.get(SHOW_HIDDEN) {
-                        Some(toml::Value::Boolean(on)) => config.show_hidden = *on,
-                        Some(_) => config.error = Some(format!("{SHOW_HIDDEN} must be true or false")),
-                        None => {}
-                    },
+                    Ok(table) => {
+                        match table.get(SHOW_HIDDEN) {
+                            Some(toml::Value::Boolean(on)) => config.show_hidden = *on,
+                            Some(_) => config.error = Some(format!("{SHOW_HIDDEN} must be true or false")),
+                            None => {}
+                        }
+                        match table.get(EXCLUDE).map(excluded_paths) {
+                            Some(Some(paths)) => config.exclude = paths,
+                            Some(None) => config.error = Some(format!("{EXCLUDE} must be a list of paths")),
+                            None => {}
+                        }
+                    }
                     Err(e) => config.error = Some(e.message().to_string()),
                 }
                 config.contents = text;
@@ -97,6 +141,8 @@ impl Config {
             toml::Table::new()
         };
         table.insert(SHOW_HIDDEN.into(), toml::Value::Boolean(self.show_hidden));
+        // Only so that it is there to be seen and filled in.
+        table.entry(EXCLUDE).or_insert_with(|| toml::Value::Array(Vec::new()));
         table
     }
 
@@ -142,24 +188,30 @@ mod tests {
 
         let mut config = Config::load_from(Some(path.clone()));
         assert!(!config.show_hidden && !config.saved && config.error.is_none());
-        assert_eq!(config.contents.trim(), "show_hidden = false");
+        assert_eq!(config.contents.trim(), "exclude = []\nshow_hidden = false");
         assert!(!path.exists(), "nothing is written until a setting changes");
 
         config.set_show_hidden(true);
         assert!(config.saved && config.error.is_none());
-        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "show_hidden = true");
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "exclude = []\nshow_hidden = true");
         assert!(Config::load_from(Some(path.clone())).show_hidden);
 
-        fs::write(&path, "other = 3\nshow_hidden = true\n").unwrap();
+        fs::write(&path, "other = 3\nshow_hidden = true\nexclude = [\"/a/b/\", \"~/c\", \"rel\"]\n").unwrap();
         let mut config = Config::load_from(Some(path.clone()));
         config.set_show_hidden(false);
         let again = Config::load_from(Some(path.clone()));
         assert!(!again.show_hidden);
         assert!(again.contents.contains("other = 3"));
+        let mut want = vec![PathBuf::from("/a/b")];
+        want.extend(std::env::home_dir().map(|h| h.join("c")));
+        assert_eq!(again.exclude, want);
 
         fs::write(&path, "show_hidden = \"yes\"\n").unwrap();
-        let bad = Config::load_from(Some(path));
+        let bad = Config::load_from(Some(path.clone()));
         assert!(!bad.show_hidden && bad.error.is_some());
+        fs::write(&path, "exclude = \"/a\"\n").unwrap();
+        let bad = Config::load_from(Some(path));
+        assert!(bad.exclude.is_empty() && bad.error.is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

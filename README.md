@@ -51,3 +51,19 @@ museum-file-explorer [DIRECTORY]
 Starts in `DIRECTORY`, or the current directory if none is given. It is read-only: nothing on disk is ever changed, except its own config file.
 
 Click to capture the mouse, then walk with `WASD` through doorways to enter folders and press `E` to read a book. Press `H` for the full list of controls.
+
+## Config
+
+Settings are kept in `config.toml`. The file is created the first time you toggle hidden files with `J`; you can also create it yourself. Press `H` to see its path and current contents, and `R` to reload it after editing.
+
+```toml
+exclude = ["~/secrets", "/mnt/backup"]
+show_hidden = false
+```
+
+| Key           | Default | Meaning |
+| ------------- | ------- | ------- |
+| `show_hidden` | `false` | Whether hidden files and folders (names starting with `.`) are shown. Toggling with `J` saves the new value here. |
+| `exclude`     | `[]`    | Folders that are never read. Each shows as a locked door, like a folder you have no permission to read, and nothing inside it is read either. Paths must be absolute or start with `~` (your home directory); relative paths are ignored and wildcards are not supported. |
+
+Comments in the file are lost when the app rewrites it.

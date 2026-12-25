@@ -411,7 +411,7 @@ fn lock_error(path: &Path) -> Option<String> {
     if gitlog::is_log_room(path) {
         return None;
     }
-    std::fs::read_dir(path).err().map(|e| e.to_string())
+    fsread::read_dir(path).err().map(|e| e.to_string())
 }
 
 impl Door {

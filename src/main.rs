@@ -45,6 +45,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("/"));
     let start = start.canonicalize().unwrap_or(start);
     let config = config::Config::load();
+    fsread::set_excluded(config.exclude.clone());
     let mut explorer = Explorer::new(start);
     explorer.show_hidden = config.show_hidden;
 

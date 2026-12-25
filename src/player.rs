@@ -256,6 +256,10 @@ fn hotkeys(
     }
 
     if keys.just_pressed(KeyCode::KeyR) {
+        // The config file too, in case it has been edited.
+        *config = crate::config::Config::load();
+        crate::fsread::set_excluded(config.exclude.clone());
+        explorer.show_hidden = config.show_hidden;
         explorer.reload();
     }
 

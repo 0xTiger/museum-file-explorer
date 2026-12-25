@@ -10,6 +10,26 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use std::collections::HashSet;
+use std::sync::RwLock;
+
+/// Folders the config file excludes (see `config.rs`): they and all in
+/// them are never read, as if reading them were not permitted.
+static EXCLUDED: RwLock<Vec<PathBuf>> = RwLock::new(Vec::new());
+
+/// What reading an excluded folder fails with.
+pub const EXCLUDED_ERROR: &str = "excluded by config file";
+
+pub fn set_excluded(paths: Vec<PathBuf>) {
+    *EXCLUDED.write().unwrap() = paths;
+}
+
+/// Opens a directory for listing, unless the config file excludes it.
+pub fn read_dir(dir: &Path) -> io::Result<fs::ReadDir> {
+    if EXCLUDED.read().unwrap().iter().any(|x| dir.starts_with(x)) {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, EXCLUDED_ERROR));
+    }
+    fs::read_dir(dir)
+}
 
 /// Bytes read from a file for its preview.
 const PREVIEW_BYTES: u64 = 128 * 1024;
@@ -47,7 +67,7 @@ pub fn list_dir(
     show_hidden: bool,
     always_show: &HashSet<PathBuf>,
 ) -> io::Result<Vec<FsEntry>> {
-    let mut entries: Vec<FsEntry> = fs::read_dir(dir)?
+    let mut entries: Vec<FsEntry> = read_dir(dir)?
         .filter_map(|e| e.ok())
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
@@ -319,5 +339,30 @@ pub fn human_age(t: Option<SystemTime>) -> String {
         86400..2_592_000 => format!("{}d ago", s / 86400),
         2_592_000..31_536_000 => format!("{} months ago", s / 2_592_000),
         _ => format!("{:.1} years ago", s as f64 / 31_536_000.0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An excluded folder can't be listed, nor can any folder in it; the
+    /// folders round it can.
+    #[test]
+    fn excluded_folders_are_not_read() {
+        let root = std::env::temp_dir().join(format!("fv3d-excluded-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("secret/inner")).unwrap();
+        fs::create_dir_all(root.join("secrets")).unwrap();
+        set_excluded(vec![root.join("secret")]);
+        let list = |p: &str| list_dir(&root.join(p), false, &HashSet::new());
+        for p in ["secret", "secret/inner"] {
+            assert_eq!(list(p).unwrap_err().to_string(), EXCLUDED_ERROR);
+        }
+        assert_eq!(list("").unwrap().len(), 2);
+        assert!(list("secrets").is_ok(), "only a like name");
+        set_excluded(Vec::new());
+        assert!(list("secret").is_ok());
+        let _ = fs::remove_dir_all(&root);
     }
 }

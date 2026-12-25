@@ -86,7 +86,7 @@ const CONTROLS: &[&str] = &[
     "Space: pause / resume audio",
     "[ / ]: seek audio 5 s back / forward",
     "J: toggle hidden files",
-    "R: reload",
+    "R: reload (folders and config file)",
     "Home: go to $HOME",
     "P: toggle debug view",
     "H: toggle this help",
