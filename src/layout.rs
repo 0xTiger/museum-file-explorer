@@ -22,6 +22,11 @@
 //! Small leaf directories (no subfolders, few files) become a labelled
 //! bookcase in the parent room instead of a room of their own.
 //!
+//! Bookcases line the walls of the ground floor; what those can't hold goes
+//! into two rows of back-to-back bookcases down the length of the room,
+//! with gaps to cross between facing doorways, and then along the walls of
+//! the galleries (see [`bookcase_slots`]).
+//!
 //! Home directories (`/home/<user>`) get a fireplace on the east wall,
 //! which never has the stairwell.
 //!
@@ -96,8 +101,8 @@ const fn side_z(slot: usize) -> f32 {
 
 /// Free space just inside the entrance.
 const ENTRY_ZONE: f32 = 2.5;
-const ROW_PITCH: f32 = 2.7;
-const SIDE_AISLE: f32 = 1.7;
+/// Free space between the far wall and the rows of freestanding bookcases.
+const ROW_END_ZONE: f32 = 2.0;
 
 pub const UNIT_W: f32 = 1.2;
 pub const BOARD_T: f32 = 0.03;
@@ -478,7 +483,8 @@ impl Surface {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnitKind {
-    /// Double-sided bookcase standing in a row in the middle of the room.
+    /// Double-sided bookcase (two back to back) standing in one of the
+    /// rows down the length of the room.
     Freestanding,
     /// Tall single-sided bookcase against a wall.
     Wall,
@@ -521,6 +527,20 @@ pub struct Unit {
     /// +z axis is its front (for wall units, pointing into the room).
     pub place: Place,
     pub label: Option<String>,
+}
+
+impl Unit {
+    /// The floor it stands on.
+    pub fn floor(&self) -> usize {
+        floor_at(self.place.pos.y)
+    }
+}
+
+impl Book {
+    /// The floor its bookcase stands on.
+    pub fn floor(&self) -> usize {
+        floor_at(self.place.pos.y)
+    }
 }
 
 pub struct Book {
@@ -1034,8 +1054,11 @@ struct DoorPlan {
     /// Ground-floor doorways only: bookcases stand on the ground floor.
     east_z: Vec<f32>,
     west_z: Vec<f32>,
+    /// The doorways (east, west) of each upper floor, whose galleries have
+    /// bookcases along the walls.
+    upper: Vec<(Vec<f32>, Vec<f32>)>,
     /// Whether there is a stairwell (in the west gallery), kept free of
-    /// bookcases on the ground floor.
+    /// bookcases.
     stairs: bool,
     /// Whether the room gets a fireplace (on the east wall).
     hearth: bool,
@@ -1091,106 +1114,116 @@ fn door_cut(center: f32) -> (f32, f32) {
     (center - h, center + h)
 }
 
-/// All bookcase slots for a room: wall units (nearest the entrance first),
-/// then `rows` rows of freestanding units.
-fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<(UnitKind, Place)> {
+/// All bookcase slots for a room, in the order they are filled: the wall
+/// units of the ground floor, then two rows of freestanding (back-to-back)
+/// units running the length of the room on either side of its centre
+/// line, then the wall units of the galleries, floor by floor.
+///
+/// The rows are broken level with every pair of side doorways, so one can
+/// cross from a doorway to the one opposite, and keep clear of whatever
+/// stands on the floor. The stairwell needs no gap: rooms with one are wide
+/// enough for the rows to stand well clear of it.
+fn bookcase_slots(width: f32, depth: f32, doors: &DoorPlan) -> Vec<(UnitKind, Place)> {
     let hw = width / 2.0;
     let wd = UnitKind::Wall.depth();
-    let mut wall = Vec::new();
-
-    let entrance_cut: Vec<_> = doors.entrance.then(|| door_cut(0.0)).into_iter().collect();
-    let north_cut: Vec<_> = doors.north.then(|| door_cut(0.0)).into_iter().collect();
-    let mut east_cuts: Vec<_> = doors.east_z.iter().map(|z| door_cut(*z)).collect();
     let hearth = hearth_z(depth, doors);
-    if let Some(z) = hearth {
-        east_cuts.push((z - HEARTH_CUT, z + HEARTH_CUT));
-    }
-    let mut west_cuts: Vec<_> = doors.west_z.iter().map(|z| door_cut(*z)).collect();
-    if doors.stairs {
-        // Keep the stairwell and the way to its entrances clear.
-        let (z0, z1) = stairwell_z();
-        west_cuts.push((z0 - STAIR_CLEARANCE, z1 + STAIR_CLEARANCE));
-    }
-
-    // The end walls run the full width; the side walls stop short of the
-    // corners so the units never overlap there.
-    for x in cases_along(-hw, hw, &entrance_cut) {
-        wall.push(Place::new(Vec3::new(x, 0.0, -wd / 2.0), 2));
-    }
-    for z in cases_along(-depth + wd, -wd, &east_cuts) {
-        wall.push(Place::new(Vec3::new(hw - wd / 2.0, 0.0, z), 3));
-    }
-    for z in cases_along(-depth + wd, -wd, &west_cuts) {
-        wall.push(Place::new(Vec3::new(-hw + wd / 2.0, 0.0, z), 1));
-    }
-    for x in cases_along(-hw, hw, &north_cut) {
-        wall.push(Place::new(Vec3::new(x, 0.0, -depth + wd / 2.0), 0));
-    }
     let has_child_rooms = doors.north || !doors.east_z.is_empty() || !doors.west_z.is_empty();
-    if has_child_rooms {
-        // Fill the walls starting near the entrance and working inwards.
-        wall.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
-    } else {
-        // No doorways to walk on to: start with the wall facing the entrance,
-        // so the books are in view without turning around, and work back
-        // towards the entrance.
-        wall.sort_by(|a, b| a.pos.z.total_cmp(&b.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
-    }
 
-    let mut slots: Vec<_> = wall.into_iter().map(|p| (UnitKind::Wall, p)).collect();
-    let per_row = units_per_row(width);
-    let row_w = per_row as f32 * UNIT_W;
-    for row in 0..rows {
-        for col in 0..per_row {
-            let pos = Vec3::new(
-                -row_w / 2.0 + UNIT_W * (col as f32 + 0.5),
-                0.0,
-                -(ENTRY_ZONE + UnitKind::Freestanding.depth() / 2.0 + row as f32 * ROW_PITCH),
-            );
-            let half_d = UnitKind::Freestanding.depth() / 2.0;
-            if let Some(hz) = hearth {
-                // Leave space in front of the fireplace.
-                let near_x =
-                    pos.x + UNIT_W / 2.0 > hw - HEARTH_D - HEARTH_STONE - HEARTH_CLEARANCE;
-                let near_z = (pos.z - hz).abs() < HEARTH_CUT + half_d;
-                if near_x && near_z {
-                    continue;
-                }
-            }
-            if doors.plinth {
-                // Leave space around the plinth, and nothing between it and
-                // the entrance, so it is in view on walking in.
-                let reach = PLINTH_HALF + PLINTH_CLEARANCE + Vec2::new(UNIT_W / 2.0, half_d);
-                if pos.x.abs() < reach.x && pos.z > plinth_z(depth, doors) - reach.y {
-                    continue;
-                }
-            }
-            if let Some((z, r)) = doors.pile {
-                // Leave space around the pile, and nothing between it and
-                // the entrance either.
-                let reach = r + PILE_CLEARANCE;
-                if pos.x.abs() < reach + UNIT_W / 2.0 && pos.z > z - reach - half_d {
-                    continue;
-                }
-            }
-            if doors.stairs {
-                // Leave an aisle along the stairwell.
-                let (z0, z1) = stairwell_z();
-                let near_x = pos.x - UNIT_W / 2.0 < -hw + GALLERY_W + STAIR_CLEARANCE;
-                let near_z = pos.z + half_d > z0 - STAIR_CLEARANCE
-                    && pos.z - half_d < z1 + STAIR_CLEARANCE;
-                if near_x && near_z {
-                    continue;
-                }
-            }
-            slots.push((UnitKind::Freestanding, Place::new(pos, 0)));
+    // The wall units of one floor, given its doorways.
+    let walls = |floor: usize, east_z: &[f32], west_z: &[f32]| {
+        let ground = floor == 0;
+        let y = floor as f32 * FLOOR_H;
+        let end_cut = |door: bool| -> Vec<(f32, f32)> { (ground && door).then(|| door_cut(0.0)).into_iter().collect() };
+        let mut east_cuts: Vec<_> = east_z.iter().map(|z| door_cut(*z)).collect();
+        if let (true, Some(z)) = (ground, hearth) {
+            east_cuts.push((z - HEARTH_CUT, z + HEARTH_CUT));
         }
+        let mut west_cuts: Vec<_> = west_z.iter().map(|z| door_cut(*z)).collect();
+        if doors.stairs {
+            // Keep the stairwell and the way to its ends clear.
+            let (z0, z1) = stairwell_z();
+            west_cuts.push((z0 - STAIR_CLEARANCE, z1 + STAIR_CLEARANCE));
+        }
+
+        // The end walls run the full width; the side walls stop short of the
+        // corners so the units never overlap there.
+        let mut wall = Vec::new();
+        for x in cases_along(-hw, hw, &end_cut(doors.entrance)) {
+            wall.push(Place::new(Vec3::new(x, y, -wd / 2.0), 2));
+        }
+        for z in cases_along(-depth + wd, -wd, &east_cuts) {
+            wall.push(Place::new(Vec3::new(hw - wd / 2.0, y, z), 3));
+        }
+        for z in cases_along(-depth + wd, -wd, &west_cuts) {
+            wall.push(Place::new(Vec3::new(-hw + wd / 2.0, y, z), 1));
+        }
+        for x in cases_along(-hw, hw, &end_cut(doors.north)) {
+            wall.push(Place::new(Vec3::new(x, y, -depth + wd / 2.0), 0));
+        }
+        if has_child_rooms {
+            // Fill the walls starting near the entrance and working inwards.
+            wall.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
+        } else {
+            // No doorways to walk on to: start with the wall facing the entrance,
+            // so the books are in view without turning around, and work back
+            // towards the entrance.
+            wall.sort_by(|a, b| a.pos.z.total_cmp(&b.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
+        }
+        wall.into_iter().map(|p| (UnitKind::Wall, p))
+    };
+
+    let mut slots: Vec<_> = walls(0, &doors.east_z, &doors.west_z).collect();
+
+    // The freestanding rows, with three aisles of the same width: one
+    // down the middle and one along each wall's bookcases.
+    let fd = UnitKind::Freestanding.depth();
+    let row_x = (width - 2.0 * wd - 2.0 * fd) / 6.0 + fd / 2.0;
+    let inner = row_x - fd / 2.0;
+    // Crossings, level with the side doorways (and where those would be).
+    let mut cuts: Vec<(f32, f32)> = (0..).map(side_z).take_while(|z| *z > -depth).map(door_cut).collect();
+    if doors.plinth && inner < PLINTH_HALF.x + PLINTH_CLEARANCE.x {
+        let (z, reach) = (plinth_z(depth, doors), PLINTH_HALF.y + PLINTH_CLEARANCE.y);
+        cuts.push((z - reach, z + reach));
+    }
+    if let Some((z, r)) = doors.pile {
+        let reach = r + PILE_CLEARANCE;
+        if inner < reach {
+            cuts.push((z - reach, z + reach));
+        }
+    }
+    let mut rows = Vec::new();
+    for (side, quarter) in [(-1.0, 1), (1.0, 3)] {
+        let mut cuts = cuts.clone();
+        if let Some(hz) = hearth.filter(|_| side > 0.0) {
+            // Leave space in front of the fireplace.
+            if row_x + fd / 2.0 > hw - HEARTH_D - HEARTH_STONE - HEARTH_CLEARANCE {
+                cuts.push((hz - HEARTH_CUT, hz + HEARTH_CUT));
+            }
+        }
+        // Each faces the middle aisle (its other face the side aisle).
+        for z in cases_along(-depth + ROW_END_ZONE, -ENTRY_ZONE, &cuts) {
+            rows.push(Place::new(Vec3::new(side * row_x, 0.0, z), quarter));
+        }
+    }
+    // Starting near the entrance: the stretch of one row up to a crossing,
+    // then the stretch opposite, then on beyond the crossing.
+    let stretch = |z: f32| ((-z - SIDE_MARGIN) / SIDE_SLOT + 0.5).floor();
+    rows.sort_by(|a, b| {
+        (stretch(a.pos.z).total_cmp(&stretch(b.pos.z)))
+            .then(a.pos.x.total_cmp(&b.pos.x))
+            .then(b.pos.z.total_cmp(&a.pos.z))
+    });
+    slots.extend(rows.into_iter().map(|p| (UnitKind::Freestanding, p)));
+
+    for (i, (east_z, west_z)) in doors.upper.iter().enumerate() {
+        slots.extend(walls(i + 1, east_z, west_z));
     }
     slots
 }
 
-fn units_per_row(width: f32) -> usize {
-    (((width - 2.0 * SIDE_AISLE) / UNIT_W).floor() as usize).max(1)
+/// The floor that something at height `y` in a room is on.
+pub fn floor_at(y: f32) -> usize {
+    ((y + 0.01) / FLOOR_H) as usize
 }
 
 /// Puts each group of books into consecutive bookcases, each group starting
@@ -1423,11 +1456,20 @@ pub fn compute(
         }
     };
     let ground: Vec<usize> = (0..sides.len()).filter(|i| side_slot(*i).0 == 0).collect();
+    // z of the doorways of one floor on the east (0) or west (1) wall.
+    let doors_z = |floor: usize, side: usize| -> Vec<f32> {
+        (0..sides.len())
+            .map(side_slot)
+            .filter(|(f, i)| *f == floor && i % 2 == side)
+            .map(|(_, i)| side_z(i / 2))
+            .collect()
+    };
     let plan = DoorPlan {
         entrance: has_entrance,
         north: north.is_some(),
-        east_z: ground.iter().filter(|i| *i % 2 == 0).map(|i| side_z(i / 2)).collect(),
-        west_z: ground.iter().filter(|i| *i % 2 == 1).map(|i| side_z(i / 2)).collect(),
+        east_z: doors_z(0, 0),
+        west_z: doors_z(0, 1),
+        upper: (1..floors).map(|f| (doors_z(f, 0), doors_z(f, 1))).collect(),
         stairs: floors > 1,
         hearth: has_hearth(path),
         plinth: readme.is_some(),
@@ -1440,18 +1482,14 @@ pub fn compute(
         .max(8.0)
         .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z));
 
-    // Use the wall bookcases first and add freestanding rows (making the room
-    // deeper, and wider if it needs many rows) only when they run out.
+    // The room is made deeper until its bookcases hold all the books: each
+    // step is room for one more bookcase along every wall and row.
     let arrange = |width: f32| {
         (0usize..)
-            .find_map(|rows| {
-                let depth = if rows == 0 {
-                    min_depth
-                } else {
-                    (ENTRY_ZONE + rows as f32 * ROW_PITCH + 1.5).max(min_depth)
-                };
-                let slots = bookcase_slots(width, depth, rows, &plan);
-                fill_slots(&groups, &slots).map(|(u, b)| (rows, depth, u, b))
+            .find_map(|step| {
+                let depth = min_depth + step as f32 * UNIT_W;
+                let slots = bookcase_slots(width, depth, &plan);
+                fill_slots(&groups, &slots).map(|(u, b)| (depth, u, b))
             })
             .unwrap()
     };
@@ -1462,11 +1500,12 @@ pub fn compute(
         None => MIN_ROOM_W,
     };
     let (mut width, mut arranged) = (first_w, arrange(first_w));
-    if arranged.0 > 2 && width < MAX_ROOM_W {
+    // A room that books have made long is wide as well.
+    if arranged.0 > min_depth.max(12.0) && width < MAX_ROOM_W {
         width = MAX_ROOM_W;
         arranged = arrange(MAX_ROOM_W);
     }
-    let (_, depth, units, books) = arranged;
+    let (depth, units, books) = arranged;
 
     // Doorways.
     let mut doors = Vec::new();
@@ -1628,7 +1667,13 @@ fn round_room(
             .collect();
         // Fill the wall starting near the entrance and working round.
         slots.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()).then(b.0.total_cmp(&a.0)));
-        let slots: Vec<_> = slots.into_iter().map(|(_, place)| (UnitKind::Wall, place)).collect();
+        // The ground floor first, then the galleries, floor by floor.
+        let slots: Vec<_> = (0..floors)
+            .flat_map(|floor| {
+                let up = Vec3::Y * (floor as f32 * FLOOR_H);
+                slots.iter().map(move |(_, p)| (UnitKind::Wall, Place { pos: p.pos + up, ..*p }))
+            })
+            .collect();
         (round, slots)
     };
     let (round, units, books) = loop {
@@ -1943,7 +1988,7 @@ pub mod tests {
                 let (z0, z1) = stairwell_z();
                 approaches.push(Aabb {
                     min: Vec3::new(-hw, 0.0, z0 - 1.0),
-                    max: Vec3::new(-hw + GALLERY_W + 1.0, DOOR_H, z1 + 1.0),
+                    max: Vec3::new(l.stair_x().1 + STAIR_RAIL_T + 1.0, DOOR_H, z1 + 1.0),
                 });
             }
 
@@ -1993,6 +2038,90 @@ pub mod tests {
         }
     }
 
+    /// What the walls of the ground floor can't hold stands in two rows down
+    /// the length of the room, broken where doorways face each other, and
+    /// then against the walls of the galleries, on their floors.
+    #[test]
+    fn rows_run_down_the_room_and_galleries_have_bookcases() {
+        for (files, rooms) in [(120, 0), (120, 5), (300, 20)] {
+            let root = std::env::temp_dir().join(format!("fv3d-rows-{files}-{rooms}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            for i in 0..files {
+                // Each in a folder that becomes a bookcase.
+                std::fs::create_dir_all(root.join(format!("s{i:04}"))).unwrap();
+                std::fs::write(root.join(format!("s{i:04}/f.txt")), "x").unwrap();
+            }
+            for i in 0..rooms {
+                std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
+            }
+            let l = compute(&root, false, &HashSet::new());
+            std::fs::remove_dir_all(&root).unwrap();
+            let case = format!("{files} bookcases, {rooms} rooms");
+            assert_eq!(l.units.len(), files, "{case}");
+            assert_eq!(l.books.len(), files, "{case}");
+            let hw = l.width / 2.0;
+
+            let rows: Vec<Aabb> =
+                l.units.iter().filter(|u| u.kind == UnitKind::Freestanding).map(unit_box).collect();
+            assert!(!rows.is_empty(), "{case}: no rows");
+            let mut xs: Vec<f32> = rows.iter().map(|b| b.center().x).collect();
+            xs.sort_by(f32::total_cmp);
+            xs.dedup_by(|a, b| (*a - *b).abs() < 1e-3);
+            assert!(xs.len() <= 2 && (xs.len() < 2 || (xs[0] + xs[1]).abs() < 1e-3), "{case}: rows at {xs:?}");
+            for b in &rows {
+                // Lengthwise, on the ground, with aisles to walk along.
+                assert!(b.max.z - b.min.z > b.max.x - b.min.x && b.min.y == 0.0, "{case}");
+                assert!(b.min.x.abs().min(b.max.x.abs()) > 0.9, "{case}: no middle aisle");
+                assert!(hw - UnitKind::Wall.depth() - b.min.x.abs().max(b.max.x.abs()) > 1.5, "{case}: no side aisle");
+                // Doorways that face each other have a clear way between them.
+                for d in l.doors.iter().filter(|d| d.wall != Wall::North) {
+                    assert!(
+                        b.min.z >= d.point.z + DOOR_W / 2.0 || b.max.z <= d.point.z - DOOR_W / 2.0,
+                        "{case}: row across the way to {:?}",
+                        d.entry.name
+                    );
+                }
+            }
+
+            let upper: Vec<&Unit> = l.units.iter().filter(|u| u.floor() > 0).collect();
+            assert_eq!(upper.is_empty(), l.floors == 1, "{case}");
+            let rects = l.gallery_rects();
+            for u in upper {
+                assert_eq!(u.kind, UnitKind::Wall);
+                assert!(u.floor() < l.floors && u.place.pos.y == u.floor() as f32 * FLOOR_H, "{case}");
+                let b = unit_box(u);
+                let (lo, hi) = (b.min.xz(), b.max.xz());
+                // On the gallery's floor, against a wall, off the stairs.
+                let eps = 1e-3;
+                for p in [lo, hi, Vec2::new(lo.x, hi.y), Vec2::new(hi.x, lo.y)] {
+                    assert!(
+                        rects.iter().any(|(a, z)| p.cmpge(*a - eps).all() && p.cmple(*z + eps).all()),
+                        "{case}: bookcase off the gallery at {p}"
+                    );
+                }
+                let at_wall = hw - lo.x.abs().max(hi.x.abs()) < eps || -lo.y < eps || hi.y + l.depth < eps
+                    || lo.y + l.depth < eps || hi.y.abs() < eps;
+                assert!(at_wall, "{case}: gallery bookcase not at a wall");
+                for d in l.doors.iter().filter(|d| d.floor == u.floor()) {
+                    let side = Vec3::Z * (DOOR_W / 2.0);
+                    let (p, q) = (d.point + side, d.point - side - d.outward + Vec3::Y * DOOR_H);
+                    assert!(!overlaps(&b, &Aabb { min: p.min(q), max: p.max(q) }), "{case}: doorway blocked");
+                }
+            }
+            // Every book is on its bookcase's floor.
+            let boxes: Vec<(usize, Aabb)> = l.units.iter().map(|u| (u.floor(), unit_box(u))).collect();
+            for book in &l.books {
+                let c = book.place.pos;
+                assert!(
+                    boxes.iter().any(|(f, b)| *f == book.floor() && c.cmpge(b.min).all() && c.cmple(b.max).all()),
+                    "{case}: book {:?} is not in a bookcase",
+                    book.entry.name
+                );
+            }
+        }
+    }
+
     /// A home directory's fireplace always finds room on the east wall,
     /// clear of the doorways, with no bookcase on it or right in front of it.
     #[test]
@@ -2009,22 +2138,23 @@ pub mod tests {
         assert!(!has_hearth(users) && !has_hearth(&users.join("a").join("b")));
         for east_doors in 0..4 {
             for stairs in [false, true] {
-                for rows in 0..4 {
+                for longer in 0..4 {
                     let east_z: Vec<f32> = (0..east_doors).map(side_z).collect();
                     let min_depth = (east_doors as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN).max(8.0);
-                    let depth = (ENTRY_ZONE + rows as f32 * ROW_PITCH + 1.5).max(min_depth);
+                    let depth = min_depth + longer as f32 * 2.7;
                     let width = if stairs { MAX_ROOM_W } else { MIN_ROOM_W };
                     let plan = DoorPlan {
                         entrance: true,
                         north: !stairs,
                         west_z: east_z.clone(),
+                        upper: if stairs { vec![(east_z.clone(), east_z.clone())] } else { vec![] },
                         east_z,
                         stairs,
                         hearth: true,
                         plinth: false,
                         pile: None,
                     };
-                    let case = format!("{east_doors} doors, stairs {stairs}, {rows} rows");
+                    let case = format!("{east_doors} doors, stairs {stairs}, depth {depth}");
                     let hz = hearth_z(depth, &plan).unwrap_or_else(|| panic!("{case}: no fireplace"));
                     let hw = width / 2.0;
                     let (h0, h1) = (hz - HEARTH_CUT, hz + HEARTH_CUT);
@@ -2039,7 +2169,7 @@ pub mod tests {
                         min: Vec3::new(hw - reach, 0.0, h0),
                         max: Vec3::new(hw, ROOM_H, h1),
                     };
-                    for (kind, place) in bookcase_slots(width, depth, rows, &plan) {
+                    for (kind, place) in bookcase_slots(width, depth, &plan) {
                         let u = Unit { kind, place, label: None };
                         assert!(!overlaps(&unit_box(&u), &zone), "{case}: bookcase at fireplace");
                     }
@@ -2186,10 +2316,12 @@ pub mod tests {
                 min: readme.pos - half,
                 max: readme.pos + half + Vec3::Y * PLINTH_H,
             };
-            // Nothing stands between it and the entrance either.
+            // Nothing stands between it and the entrance either: the rows
+            // of bookcases run along either side of the way to it.
+            let view = Vec3::new(PLINTH_HALF.x + 0.3, 0.0, 0.0);
             let in_front = Aabb {
-                min: around.min,
-                max: Vec3::new(around.max.x, ROOM_H, -UnitKind::Wall.depth()),
+                min: readme.pos - view,
+                max: Vec3::new(view.x, ROOM_H, -UnitKind::Wall.depth()),
             };
             for (i, u) in l.units.iter().enumerate() {
                 assert!(!overlaps(&unit_box(u), &around), "{files} files, {rooms} rooms: bookcase {i} crowds the plinth");

@@ -1774,7 +1774,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
 
     // Bookcases. Pieces are described in the unit's own frame (front = +z)
     // and rotated into room space.
-    for u in &l.units {
+    for u in l.units.iter().filter(|u| u.floor() < floors) {
         let hu = UNIT_W / 2.0;
         let hd = u.kind.depth() / 2.0;
         let h = u.kind.height();
@@ -1929,7 +1929,7 @@ fn spawn_room(
     let mut books = Vec::new();
     let mut random: [Vec<_>; 2] = default();
     let mut circuits = Vec::new();
-    for book in &l.books {
+    for book in l.books.iter().filter(|b| b.floor() < floors) {
         let tf = book.place.transform().with_scale(book.size);
         // The random devices' books are meshes of their own, coloured by
         // their material, which changes hue over time.
@@ -2104,7 +2104,7 @@ fn spawn_room(
     });
 
     commands.entity(root).with_children(|p| {
-        for book in &l.books {
+        for book in l.books.iter().filter(|b| b.floor() < floors) {
             p.spawn(Interactable {
                 kind: InteractKind::Book,
                 entry: book.entry.clone(),
