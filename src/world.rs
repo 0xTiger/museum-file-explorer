@@ -32,7 +32,8 @@
 //! kept as boxes and surfaces in frames of their own (`Obb`, `Ground`)
 //! rather than square to the world.
 //!
-//! The lamps and fires are not light entities: `portal_clip.wesl` lights
+//! The lamps and fires are not light entities (the only ones are the green
+//! status lamps of the engine room, see `engine.rs`): `portal_clip.wesl` lights
 //! each room's geometry by that room's own lamps, so light doesn't pass
 //! through walls into other rooms, and costs the same however many rooms
 //! are in view. The spotlights on a repository's pile of commits cast

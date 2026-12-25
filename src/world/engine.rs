@@ -29,8 +29,17 @@
 //!
 //! All the racks and units of a room are one mesh and all their lamps and
 //! bars another (which is the one that changes every time), coloured by
-//! vertex colours: the lamps glow because of their vertex alpha (see
-//! `portal_clip.wesl`), not because they are lights.
+//! vertex colours: they glow because of their vertex alpha (see
+//! `portal_clip.wesl`).
+//!
+//! The green lamps, those of the processes at work, shine as well: on
+//! their unit and on what is near it. The lamps of all other states only
+//! glow. Unlike the room's own lamps (see `world.rs`) these are light
+//! entities, a point light in front of each green lamp: they keep
+//! changing, and Bevy only works out those near what it draws. They cast
+//! no shadows and reach no further than [`LIGHT_RANGE`], which is less
+//! than the way to the nearest wall, so none of their light gets into
+//! other rooms.
 
 use bevy::camera::visibility::NoFrustumCulling;
 
@@ -63,6 +72,11 @@ const LAMP_SIZE: f32 = 0.07;
 const BAR_X: (f32, f32) = (-0.11, 0.23);
 const BAR_H: f32 = 0.05;
 const BAR_OFFSET: f32 = 0.055;
+/// The light of a green status lamp at its brightest, in lumens, how far
+/// it reaches, and how far in front of the lamp it is.
+const LIGHT_LUMENS: f32 = 4000.0;
+const LIGHT_RANGE: f32 = 1.5;
+const LIGHT_OUT: f32 = 0.18;
 /// Share of a processor above which a process counts as busy.
 const BUSY: f32 = 0.001;
 
@@ -89,6 +103,9 @@ pub(super) struct Engine {
     own_solids: usize,
     bodies: Handle<Mesh>,
     lamps: Handle<Mesh>,
+    /// Parent of the room's meshes, and of the lamps' lights, which are
+    /// hidden with them.
+    shown: Entity,
     /// The reading (see `procfs::Snapshot`) the room shows.
     seq: u64,
 }
@@ -111,7 +128,14 @@ struct Machine {
     dead_since: Option<f32>,
     /// What the player looks at.
     item: Entity,
+    /// The light of its status lamp, if that shines (see [`at_work`]),
+    /// and how bright the lamp was when the light was last set.
+    light: Option<(Entity, f32)>,
 }
+
+/// A status lamp: its linear colour, how bright it is (up to 1), and the
+/// vertex alpha that makes it glow as it does.
+type Lamp = ([f32; 3], f32, f32);
 
 impl Machine {
     /// Height of its middle.
@@ -192,6 +216,7 @@ pub(super) fn spawn(
         own_solids,
         bodies,
         lamps,
+        shown: meshes,
         seq: 0,
     });
 }
@@ -248,6 +273,9 @@ pub(super) fn run_engines(
                 // It has become another program, which belongs in another
                 // rack: out of this one, and in again like a new process.
                 commands.entity(m.item).despawn();
+                if let Some((light, _)) = m.light {
+                    commands.entity(light).despawn();
+                }
                 engine.machines[i] = None;
                 rebuilt = true;
             }
@@ -283,6 +311,7 @@ pub(super) fn run_engines(
                 level,
                 dead_since: None,
                 item: commands.spawn(ChildOf(root)).id(),
+                light: None,
             };
             furnish(&mut commands, frame, &mut m);
             let i = bay * BAY_LEVELS + level;
@@ -299,6 +328,9 @@ pub(super) fn run_engines(
                 None => m.dead_since = Some(now),
                 Some(since) if now - since > DEAD_KEEP => {
                     commands.entity(m.item).despawn();
+                    if let Some((light, _)) = m.light {
+                        commands.entity(light).despawn();
+                    }
                     engine.machines[i] = None;
                 }
                 Some(_) => continue,
@@ -312,6 +344,13 @@ pub(super) fn run_engines(
             {
                 commands.entity(rack.label).despawn();
                 rebuilt = true;
+            }
+        }
+
+        // The green lamps' lights, where the lamps have changed.
+        for (bay, machines) in engine.bays.iter().zip(engine.machines.chunks_mut(BAY_LEVELS)) {
+            for m in machines.iter_mut().flatten() {
+                shine(&mut commands, engine.shown, *bay, m);
             }
         }
 
@@ -425,22 +464,63 @@ fn memory_share(rss: u64, total: u64) -> f32 {
     (mib(rss).log2() / mib(total).log2().max(1.0)).clamp(0.0, 1.0)
 }
 
+/// Whether a machine's process is at work, which is when its lamp is
+/// green: it has used more than [`BUSY`] of a processor over the last
+/// reading, or is running this instant. Not if it has exited, is stopped
+/// or is a zombie.
+fn at_work(m: &Machine) -> bool {
+    let state = m.proc.state;
+    m.dead_since.is_none() && !matches!(state, 'T' | 't' | 'Z' | 'X' | 'x') && (m.proc.cpu > BUSY || state == 'R')
+}
+
+/// Brings the light of a machine's status lamp up to date with the lamp:
+/// a point light a little in front of it, among the room's meshes
+/// (`shown`), while the lamp is green, and none otherwise.
+fn shine(commands: &mut Commands, shown: Entity, bay: Place, m: &mut Machine) {
+    if !at_work(m) {
+        if let Some((light, _)) = m.light.take() {
+            commands.entity(light).despawn();
+        }
+        return;
+    }
+    let (color, level, _) = lamp(m);
+    if m.light.is_some_and(|(_, was)| was == level) {
+        return;
+    }
+    let light = m.light.map_or_else(|| commands.spawn(ChildOf(shown)).id(), |(light, _)| light);
+    m.light = Some((light, level));
+    commands.entity(light).insert((
+        PointLight {
+            color: Color::linear_rgb(color[0], color[1], color[2]),
+            intensity: LIGHT_LUMENS * level,
+            range: LIGHT_RANGE,
+            ..default()
+        },
+        Transform::from_translation(bay.apply(Vec3::new(LAMP_X, m.mid(), FRONT + LIGHT_OUT))),
+    ));
+}
+
+/// What a machine's status lamp is like right now.
+fn lamp(m: &Machine) -> Lamp {
+    let busy = m.proc.cpu.clamp(0.0, 1.0);
+    match m.proc.state {
+        _ if m.dead_since.is_some() => ([0.01, 0.01, 0.01], 1.0, 1.0),
+        'T' | 't' => ([1.0, 0.05, 0.03], 1.0, GLOW_ALPHA),
+        'Z' | 'X' | 'x' => ([0.85, 0.85, 1.0], 1.0, FLICKER_ALPHA),
+        _ if at_work(m) => ([0.08, 1.0, 0.2], 0.45 + 0.55 * busy.sqrt(), GLOW_ALPHA),
+        'D' => ([0.12, 0.4, 1.0], 1.0, BLINK_ALPHA),
+        'I' => ([0.3, 0.4, 0.6], 0.1, GLOW_ALPHA),
+        'S' => ([1.0, 0.38, 0.03], 0.3, GLOW_ALPHA),
+        _ => ([0.4, 0.4, 0.4], 0.3, GLOW_ALPHA),
+    }
+}
+
 /// What glows on a machine: its status lamp, and as much of its bars as
 /// the processor time it has used and the memory it holds fill.
 fn lights(boxes: &mut Vec<(Transform, [f32; 4])>, bay: Place, m: &Machine, mem_total: u64) {
     let dead = m.dead_since.is_some();
     let busy = m.proc.cpu.clamp(0.0, 1.0);
-    // Linear colour, how bright, and how it glows.
-    let (color, level, glow) = match m.proc.state {
-        _ if dead => ([0.01, 0.01, 0.01], 1.0, 1.0),
-        'T' | 't' => ([1.0, 0.05, 0.03], 1.0, GLOW_ALPHA),
-        'Z' | 'X' | 'x' => ([0.85, 0.85, 1.0], 1.0, FLICKER_ALPHA),
-        state if m.proc.cpu > BUSY || state == 'R' => ([0.08, 1.0, 0.2], 0.45 + 0.55 * busy.sqrt(), GLOW_ALPHA),
-        'D' => ([0.12, 0.4, 1.0], 1.0, BLINK_ALPHA),
-        'I' => ([0.3, 0.4, 0.6], 0.1, GLOW_ALPHA),
-        'S' => ([1.0, 0.38, 0.03], 0.3, GLOW_ALPHA),
-        _ => ([0.4, 0.4, 0.4], 0.3, GLOW_ALPHA),
-    };
+    let (color, level, glow) = lamp(m);
     let lamp = [color[0] * level, color[1] * level, color[2] * level, glow];
     let (half, y) = (LAMP_SIZE / 2.0, m.mid());
     piece(boxes, bay, Vec3::new(LAMP_X - half, y - half, FRONT), Vec3::new(LAMP_X + half, y + half, FRONT + 0.02), lamp);
