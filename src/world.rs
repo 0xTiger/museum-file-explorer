@@ -90,7 +90,8 @@ const LABEL_RANGE: f32 = 16.0;
 /// lose their shortest edges, which only makes the window larger.
 const MAX_EDGES: usize = 11;
 /// `vec4`s per cell for its lights in the shader's buffer, after its window:
-/// two rows of lamps (first lamp and count, step to the next) and a fire
+/// two rows of lamps (first lamp and count, step to the next and which lamp
+/// blinks) and a fire
 /// (position and phase, whether there is one).
 const LIGHT_ROWS: usize = 6;
 /// `vec4`s per cell in the shader's buffer: its window (a header and the
@@ -193,7 +194,8 @@ struct Spawned {
     /// Parent of the entrance corridor's meshes, likewise.
     corridor: Entity,
     /// The room's row of ceiling lamps in world space, as in the shader's
-    /// buffer: the first lamp and their number, and the step to the next.
+    /// buffer: the first lamp and their number, and the step to the next
+    /// with one more than the number of the lamp that blinks (0 for none).
     lamps: [[f32; 4]; 2],
     /// The room's fire, likewise: its position and flicker phase, and
     /// whether there is one.
@@ -504,6 +506,8 @@ struct Assets3d {
     wood: Mat,
     trim: Mat,
     lamp: Mat,
+    /// The threads of a cobweb.
+    web: Mat,
     /// Fireplace: its flagstone masonry, the sooty inside of the firebox,
     /// the fire dogs, the logs' bark and cut ends, the embers under them,
     /// the flames (`fire`, and their brighter heart) and the smoke.
@@ -590,6 +594,7 @@ fn setup_assets(
         wood: mat(Color::srgb(0.25, 0.15, 0.08), 0.6),
         trim: mat(Color::srgb(0.18, 0.10, 0.05), 0.6),
         lamp: Handle::default(),
+        web: mat(Color::srgb(0.78, 0.78, 0.75), 1.0),
         stone: Handle::default(),
         soot: mat(Color::srgb(0.05, 0.04, 0.04), 1.0),
         iron: mat(Color::srgb(0.10, 0.10, 0.11), 0.5),
@@ -1119,6 +1124,8 @@ struct Builder {
     labels: Vec<(Vec3, String, LabelStyle)>,
     /// Where the fireplace's light goes, if the room has one.
     fire: Option<Vec3>,
+    /// Which of the room's lights blinks, if one does.
+    blink: Option<usize>,
     /// The fire's tongues of flame, and where its smoke rises from.
     flames: Vec<Flame>,
     licks: Option<Vec3>,
@@ -1339,6 +1346,50 @@ impl Builder {
     }
 }
 
+/// Mean age of a room's files (days) beyond which it has a cobweb, and
+/// beyond which one of its lamps blinks.
+const COBWEB_DAYS: f32 = 365.0;
+const BLINK_DAYS: f32 = 3650.0;
+/// Spokes of a cobweb, the rings of thread across them (as fractions of the
+/// spokes' length), and how thick the threads are.
+const WEB_SPOKES: usize = 5;
+const WEB_RINGS: [f32; 4] = [0.3, 0.5, 0.72, 0.94];
+const WEB_THREAD: f32 = 0.011;
+
+/// A cobweb across a top corner of the room: spokes fanning out from
+/// `corner` between the two walls (`u` and `v` point along them, into the
+/// room) and sloping down from the ceiling, with rings of sagging thread
+/// from spoke to spoke.
+fn build_cobweb(b: &mut Builder, assets: &Assets3d, corner: Vec3, u: Vec3, v: Vec3, seed: &str) {
+    let mut thread = |from: Vec3, to: Vec3| {
+        let along = to - from;
+        let tf = Transform::from_translation((from + to) / 2.0)
+            .with_rotation(Quat::from_rotation_arc(Vec3::X, along.normalize()))
+            .with_scale(Vec3::new(along.length(), WEB_THREAD, WEB_THREAD));
+        b.meshes.push((tf, assets.web.clone()));
+    };
+    // Just clear of the walls and the ceiling.
+    let hub = corner + (u + v - Vec3::Y) * 0.012;
+    let spokes: Vec<Vec3> = (0..WEB_SPOKES)
+        .map(|k| {
+            let turn = k as f32 / (WEB_SPOKES - 1) as f32 * std::f32::consts::FRAC_PI_2;
+            let dir = (u * turn.cos() + v * turn.sin() - Vec3::Y * 0.6).normalize();
+            dir * (0.95 + 0.5 * layout::hash01(seed, 20 + k as u64))
+        })
+        .collect();
+    for spoke in &spokes {
+        thread(hub, hub + *spoke);
+    }
+    for pair in spokes.windows(2) {
+        for ring in WEB_RINGS {
+            let (from, to) = (pair[0] * ring, pair[1] * ring);
+            let sag = (from + to) / 2.0 * 0.86;
+            thread(hub + from, hub + sag);
+            thread(hub + sag, hub + to);
+        }
+    }
+}
+
 /// The static geometry of a room (boxes, collision boxes, labels) and the
 /// positions of its lights, in room space.
 fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) -> (Builder, Vec<Vec3>) {
@@ -1353,6 +1404,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         solids: Vec::new(),
         labels: Vec::new(),
         fire: None,
+        blink: None,
         flames: Vec::new(),
         licks: None,
         smoke: None,
@@ -1641,6 +1693,32 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         lights.push(Vec3::new(x, top - 0.4, z));
     }
 
+    // Age shows: a cobweb in one of the top corners of a room whose files
+    // are a year old on average, and a failing lamp after ten. Which corner
+    // and which lamp depends on the room's path alone.
+    let age = l.avg_age_days.unwrap_or(0.0);
+    let seed = l.path.to_string_lossy();
+    if age > COBWEB_DAYS {
+        // Only corners that have both their walls.
+        let ends = [(open_n.is_none(), -d, 1.0), (open_s.is_none(), 0.0, -1.0)];
+        let corners: Vec<(Vec3, Vec3, Vec3)> = ends
+            .into_iter()
+            .filter(|(walled, ..)| *walled)
+            .flat_map(|(_, z, inward)| {
+                [-1.0, 1.0].map(|side| (Vec3::new(side * hw, top, z), Vec3::X * -side, Vec3::Z * inward))
+            })
+            .collect();
+        if !corners.is_empty() {
+            let pick = (layout::hash01(&seed, 11) * corners.len() as f32) as usize;
+            let (corner, u, v) = corners[pick.min(corners.len() - 1)];
+            build_cobweb(&mut b, assets, corner, u, v, &seed);
+        }
+    }
+    if age > BLINK_DAYS && row.count > 0 {
+        let pick = (layout::hash01(&seed, 12) * row.count as f32) as usize;
+        b.blink = Some(row.before + pick.min(row.count - 1));
+    }
+
     // Notes about the room itself.
     let mut notes = Vec::new();
     if let Some(err) = &l.error {
@@ -1685,6 +1763,7 @@ fn spawn_room(
         solids,
         labels,
         fire,
+        blink,
         flames,
         licks,
         smoke,
@@ -1835,7 +1914,8 @@ fn spawn_room(
             let step = lights.get(1).map_or(Vec3::ZERO, |next| *next - first);
             [
                 row(place.apply(first), lights.len() as f32),
-                row(Place::rotate(place.quarter, step), 0.0),
+                // One more than the blinking lamp's number, or none.
+                row(Place::rotate(place.quarter, step), blink.map_or(0.0, |i| i as f32 + 1.0)),
             ]
         }
     };
@@ -2649,6 +2729,7 @@ mod tests {
             wood: Handle::default(),
             trim: Handle::default(),
             lamp: Handle::default(),
+            web: Handle::default(),
             stone: Handle::default(),
             soot: Handle::default(),
             iron: Handle::default(),

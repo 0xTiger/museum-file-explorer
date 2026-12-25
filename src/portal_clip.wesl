@@ -7,7 +7,8 @@
 // - a header (x = number of edges) and then up to `MAX_EDGES` edges
 //   (a, b, c), inside where a*x + b*y + c >= 0 for the fragment's NDC
 //   position (x, y);
-// - two rows of lamps, each as (first lamp, count) and (step to the next);
+// - two rows of lamps, each as (first lamp, count) and (step to the next,
+//   one more than the number of the lamp that blinks, or 0);
 // - a fire, as (position, flicker phase) and (x = whether there is one).
 //
 // Slot 0 is never clipped, and has no lights.
@@ -63,6 +64,13 @@ fn point_light(p: vec3<f32>, n: vec3<f32>, at: vec3<f32>, color: vec3<f32>, rang
     return color * (attenuation * max(dot(n, to * inverseSqrt(max(d2, 0.0001))), 0.0));
 }
 
+// Whether the failing lamp at `at` is on right now (1) or off (0): a few
+// incommensurate sines make it stutter irregularly, mostly on.
+fn blink_on(at: vec3<f32>) -> f32 {
+    let t = globals.time + at.x * 0.37 + at.z * 0.53;
+    return step(-0.4, sin(t * 2.1) + 0.7 * sin(t * 5.3 + 1.3) + 0.5 * sin(t * 11.9 + 0.4));
+}
+
 // Light from the row of lamps at `row`. Only the lamps around the nearest
 // one are in range: they are at least `LAMP_RANGE` / 2.5 apart.
 fn lamp_row(p: vec3<f32>, n: vec3<f32>, row: u32) -> vec3<f32> {
@@ -72,10 +80,16 @@ fn lamp_row(p: vec3<f32>, n: vec3<f32>, row: u32) -> vec3<f32> {
     if count <= 0 {
         return vec3(0.0);
     }
+    let blinking = i32(windows[row + 1u].w) - 1;
     let nearest = i32(round(dot(p - first.xyz, stride) / max(dot(stride, stride), 0.0001)));
     var light = vec3(0.0);
     for (var i = max(nearest - 2, 0); i <= min(nearest + 2, count - 1); i++) {
-        light += point_light(p, n, first.xyz + stride * f32(i), LAMP_COLOR, LAMP_RANGE);
+        let at = first.xyz + stride * f32(i);
+        var color = LAMP_COLOR;
+        if i == blinking {
+            color *= blink_on(at);
+        }
+        light += point_light(p, n, at, color, LAMP_RANGE);
     }
     return light;
 }
@@ -130,6 +144,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         pbr_input.material.alpha_cutoff,
         pbr_input.material.base_color,
     );
+    // The fitting of a blinking lamp goes dark with its light: whatever
+    // glows right above the light is that.
+    if slot != 0u {
+        let row = slot * SLOT_STRIDE + LIGHTS_AT;
+        let blinking = i32(windows[row + 1u].w) - 1;
+        if blinking >= 0 {
+            let at = windows[row].xyz + windows[row + 1u].xyz * f32(blinking);
+            let off = pbr_input.world_position.xyz - at;
+            if dot(off, off) < 0.5 && off.y > 0.0 {
+                let dim = mix(0.04, 1.0, blink_on(at));
+                pbr_input.material.emissive = vec4(pbr_input.material.emissive.rgb * dim, pbr_input.material.emissive.a);
+            }
+        }
+    }
     var out: FragmentOutput;
     out.color = apply_pbr_lighting(pbr_input);
     let light = cell_light(pbr_input.world_position.xyz, pbr_input.N, slot);

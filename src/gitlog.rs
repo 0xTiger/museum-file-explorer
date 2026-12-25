@@ -597,6 +597,7 @@ pub fn layout(path: &Path) -> RoomLayout {
         shelf_dirs: 0,
         books_not_shown: 0,
         rooms_not_shown: 0,
+        avg_age_days: None,
         error: None,
         pending: false,
         arched: true,

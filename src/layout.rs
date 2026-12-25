@@ -449,6 +449,9 @@ pub struct RoomLayout {
     pub shelf_dirs: usize,
     pub books_not_shown: usize,
     pub rooms_not_shown: usize,
+    /// Mean age in days of the room's files (those of its bookcase-folders
+    /// too), by when they were last modified; `None` if it has none.
+    pub avg_age_days: Option<f32>,
     pub error: Option<String>,
     /// Not known yet (a git history gallery whose commits git is still
     /// listing): to be laid out again, not kept or built.
@@ -589,7 +592,7 @@ fn stairwell_z() -> (f32, f32) {
     (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF)
 }
 
-fn hash01(s: &str, salt: u64) -> f32 {
+pub fn hash01(s: &str, salt: u64) -> f32 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     salt.hash(&mut h);
     s.hash(&mut h);
@@ -990,6 +993,16 @@ pub fn compute(
         rooms.insert(0, log);
     }
 
+    let now = std::time::SystemTime::now();
+    let ages: Vec<f32> = files
+        .iter()
+        .chain(&readme)
+        .chain(shelves.iter().flat_map(|(_, f)| f))
+        .filter_map(|f| f.modified)
+        .map(|m| now.duration_since(m).map_or(0.0, |d| d.as_secs_f32() / 86400.0))
+        .collect();
+    let avg_age_days = (!ages.is_empty()).then(|| ages.iter().sum::<f32>() / ages.len() as f32);
+
     // Book groups: loose files first, then one group per bookcase-folder.
     let mut groups: Vec<(Option<String>, Vec<FsEntry>)> = Vec::new();
     let mut placed = 0usize;
@@ -1130,6 +1143,7 @@ pub fn compute(
         shelf_dirs: shelves.len(),
         books_not_shown: not_shown,
         rooms_not_shown,
+        avg_age_days,
         error,
         pending: false,
         arched: false,
