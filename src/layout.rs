@@ -401,6 +401,17 @@ pub struct Door {
     /// corridor between them, so the two look like one room. `point` is on
     /// the line where they meet.
     pub open: Option<(f32, f32)>,
+    /// Why the folder can't be read, if it can't: the doorway is then shut
+    /// by a locked door, and there is no room behind it.
+    pub locked: Option<String>,
+}
+
+/// The error from reading the folder at `path`, if it can't be read.
+fn lock_error(path: &Path) -> Option<String> {
+    if gitlog::is_log_room(path) {
+        return None;
+    }
+    std::fs::read_dir(path).err().map(|e| e.to_string())
 }
 
 impl Door {
@@ -1347,7 +1358,7 @@ enum Child {
 
 fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> Child {
     let mut e = e.clone();
-    // Unreadable directories become (empty) rooms that show the error.
+    // Unreadable directories become doorways with a locked door.
     let Ok(children) = fsread::list_dir(&e.path, show_hidden, always_show) else {
         return Child::Room(e);
     };
@@ -1614,6 +1625,7 @@ pub fn compute(
         let point = Vec3::new(0.0, 0.0, -depth);
         doors.push(Door {
             arched: gitlog::is_log_room(&n.path),
+            locked: lock_error(&n.path),
             open: None,
             entry: n,
             wall: Wall::North,
@@ -1634,6 +1646,7 @@ pub fn compute(
         let point = Vec3::new(outward.x * width / 2.0, floor as f32 * FLOOR_H, z);
         doors.push(Door {
             arched: gitlog::is_log_room(&e.path),
+            locked: lock_error(&e.path),
             open: None,
             entry: e,
             wall,
@@ -1799,6 +1812,7 @@ fn round_room(
             let point = centre + outward * door_r + Vec3::Y * (floor as f32 * FLOOR_H);
             Door {
                 arched: gitlog::is_log_room(&entry.path),
+                locked: lock_error(&entry.path),
                 open: None,
                 entry,
                 wall: Wall::Round,

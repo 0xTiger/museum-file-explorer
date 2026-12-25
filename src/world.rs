@@ -93,6 +93,10 @@ const MAX_PORTAL_DEPTH: usize = 16;
 /// (nearly) in it, where projecting it is unreliable.
 const PORTAL_NEAR: f32 = 0.5;
 const ENTRY_NOTE_Z: f32 = 1.5;
+/// How far a locked door is set back into its doorway, and the height of
+/// the note on it.
+const LOCKED_DOOR_INSET: f32 = 0.08;
+const LOCKED_NOTE_Y: f32 = 1.4;
 /// Width of a door frame's side posts.
 const FRAME_W: f32 = 0.14;
 /// Thickness of the gallery floors.
@@ -835,7 +839,8 @@ fn refresh_known(
         let mut children: Vec<(f32, &Door)> = l
             .doors
             .iter()
-            .filter(|door| !places.contains_key(&door.entry.path))
+            // Nothing is behind a locked door.
+            .filter(|door| door.locked.is_none() && !places.contains_key(&door.entry.path))
             .map(|door| (dist.max(link_child(&mut portals, &path, place, door, pos)), door))
             .collect();
         if here {
@@ -1787,6 +1792,43 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         let half = side * (DOOR_W / 2.0 + 0.14) + depth_axis * 0.06 + Vec3::Y * 0.07;
         b.block(c - half, c + half, &trim, false);
     }
+    // Locked doors, shutting the doorways of folders that can't be read:
+    // a panelled door set back in the wall, with a padlock on its hasp and
+    // the error at chest height.
+    for dr in l.doors.iter().filter(|dr| dr.floor < floors && dr.open.is_none()) {
+        let Some(err) = &dr.locked else {
+            continue;
+        };
+        // +x along the wall, +z back into the room, the door's face at
+        // z = -LOCKED_DOOR_INSET.
+        let frame = dr.frame();
+        let face = -LOCKED_DOOR_INSET;
+        let hw = DOOR_W / 2.0;
+        b.block_in(frame, Vec3::new(-hw, 0.0, face - 0.06), Vec3::new(hw, DOOR_H, face), &wood, false);
+        // Something to walk into, flush with the wall so as not to catch
+        // on in passing.
+        b.solid_in(frame, Vec3::new(-hw, 0.0, -WALL_T), Vec3::new(hw, DOOR_H, 0.0));
+        // Raised rails and stiles round two panels.
+        let rail = 0.16;
+        for (y0, y1) in [(0.0, 0.24), (1.02, 1.02 + rail), (DOOR_H - rail, DOOR_H)] {
+            b.block_in(frame, Vec3::new(-hw, y0, face), Vec3::new(hw, y1, face + 0.025), &trim, false);
+        }
+        for (x0, x1) in [(-hw, -hw + rail), (hw - rail, hw)] {
+            b.block_in(frame, Vec3::new(x0, 0.24, face), Vec3::new(x1, DOOR_H - rail, face + 0.025), &trim, false);
+        }
+        // The hasp across the edge of the door, and the padlock hanging
+        // from it: its shackle and its body.
+        let iron = &assets.iron;
+        let (x, y) = (hw - 0.2, 1.02 + rail / 2.0);
+        b.block_in(frame, Vec3::new(x - 0.12, y - 0.03, face + 0.025), Vec3::new(hw, y + 0.03, face + 0.04), iron, false);
+        for s in [-1.0, 1.0] {
+            let sx = x + s * 0.035;
+            b.block_in(frame, Vec3::new(sx - 0.01, y - 0.1, face + 0.04), Vec3::new(sx + 0.01, y + 0.02, face + 0.06), iron, false);
+        }
+        b.block_in(frame, Vec3::new(x - 0.07, y - 0.22, face + 0.03), Vec3::new(x + 0.07, y - 0.1, face + 0.075), iron, false);
+        b.label(dr.point - dr.outward * 0.05 + Vec3::Y * LOCKED_NOTE_Y, format!("cannot read this folder: {err}"));
+    }
+
     // Signs for subfolders; the way into a repository's history is not a
     // folder, and is marked as git's.
     for dr in subfolder_doors {

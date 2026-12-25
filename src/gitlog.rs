@@ -871,6 +871,7 @@ pub fn layout(path: &Path) -> RoomLayout {
             floor: 0,
             arched: false,
             open: Some(open),
+            locked: None,
         });
     }
     // One row of lamps for the whole hall.
