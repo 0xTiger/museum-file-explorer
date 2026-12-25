@@ -23,6 +23,7 @@ mod layout;
 mod markdown;
 mod noise;
 mod pcb;
+mod pile;
 mod player;
 mod world;
 

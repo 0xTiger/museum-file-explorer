@@ -12,7 +12,7 @@ use crate::gitlog;
 use crate::audioview::AudioPreview;
 use crate::imageview::ImagePreview;
 use crate::layout::{CORRIDOR_LEN, Place};
-use crate::world::{Explorer, Ground, InteractKind, Interactable, Nearby, Solids, entrance_pose};
+use crate::world::{Explorer, Ground, InteractKind, Interactable, Nearby, RoomGeom, Solids, VisibleRooms, entrance_pose};
 
 pub const EYE_HEIGHT: f32 = 1.7;
 const RADIUS: f32 = 0.3;
@@ -176,15 +176,18 @@ fn move_step(
 ) -> Vec3 {
     let feet = pos.y - EYE_HEIGHT;
     // Push the player out of anything solid at their height (two passes
-    // handle corners).
+    // handle corners). Each solid is a box in a frame of its own, which
+    // needn't be square to the world.
     for _ in 0..2 {
         for s in solids.iter().flat_map(|s| s.0.iter()) {
+            let local = s.frame.to_local(pos);
+            let feet = local.y - EYE_HEIGHT;
             if s.max.y <= feet + STEP || s.min.y >= feet + HEAD {
                 continue;
             }
             let min = s.min.xz() - RADIUS;
             let max = s.max.xz() + RADIUS;
-            let xz = pos.xz();
+            let xz = local.xz();
             if xz.x > min.x && xz.x < max.x && xz.y > min.y && xz.y < max.y {
                 let pushes = [
                     (xz.x - min.x, Vec2::new(min.x, xz.y)),
@@ -196,8 +199,9 @@ fn move_step(
                     .into_iter()
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .unwrap();
+                let out = s.frame.apply(Vec3::new(out.x, local.y, out.y));
                 pos.x = out.x;
-                pos.z = out.y;
+                pos.z = out.z;
             }
         }
     }
@@ -206,8 +210,7 @@ fn move_step(
     // the current height.
     let ground = ground
         .iter()
-        .flat_map(|g| g.0.iter())
-        .filter_map(|s| s.height_at(pos.xz()))
+        .flat_map(|g| g.heights_at(pos))
         .filter(|h| *h <= feet + STEP)
         .reduce(f32::max);
     pos.y = ground.unwrap_or(feet) + EYE_HEIGHT;
@@ -276,16 +279,25 @@ fn ray_aabb(origin: Vec3, dir: Vec3, min: Vec3, max: Vec3) -> Option<f32> {
 fn find_look_target(
     camera: Single<&Transform, With<Player>>,
     items: Query<(Entity, &Interactable, &ChildOf)>,
-    nearby: Query<(), With<Nearby>>,
+    nearby: Query<&RoomGeom, With<Nearby>>,
+    visible: Res<VisibleRooms>,
     mut target: ResMut<LookTarget>,
 ) {
     let origin = camera.translation;
     let dir = camera.forward().as_vec3();
     target.0 = items
         .iter()
-        // Only rooms next to the current one: others may overlap it.
-        .filter(|(_, i, room)| nearby.contains(room.parent()) && i.bounds.distance_xz(origin) <= REACH)
-        .filter_map(|(e, i, _)| ray_aabb(origin, dir, i.bounds.min, i.bounds.max).map(|t| (e, t)))
+        // Only rooms next to the current one, and of those only the ones
+        // that show in the middle of the screen: others may overlap them.
+        .filter(|(_, i, room)| {
+            nearby.get(room.parent()).is_ok_and(|geom| visible.shows(&geom.0, Vec2::ZERO))
+                && i.bounds.distance_xz(origin) <= REACH
+        })
+        .filter_map(|(e, i, _)| {
+            // In the box's own frame, where it is square to the axes.
+            let frame = i.bounds.frame;
+            ray_aabb(frame.to_local(origin), frame.unrotate(dir), i.bounds.min, i.bounds.max).map(|t| (e, t))
+        })
         .filter(|(_, t)| *t <= REACH)
         .min_by(|a, b| a.1.total_cmp(&b.1))
         .map(|(e, _)| e);
@@ -345,7 +357,9 @@ fn highlight_target(mut gizmos: Gizmos, target: Res<LookTarget>, items: Query<&I
         && item.kind != InteractKind::Doorway
     {
         let b = item.bounds;
-        let tf = Transform::from_translation(b.center()).with_scale(b.half() * 2.0 + 0.01);
+        let tf = Transform::from_translation(b.center())
+            .with_rotation(b.frame.rotation())
+            .with_scale(b.size() + 0.01);
         gizmos.cube(tf, Color::srgb(1.0, 0.95, 0.4));
     }
 }

@@ -27,6 +27,11 @@
 //! the room is current or an ancestor of it: the player can't enter it
 //! through them.
 //!
+//! Rooms are square to their parent, except those off the wall of a round
+//! room (see `layout.rs`): so what collides, is stood on or looked at is
+//! kept as boxes and surfaces in frames of their own (`Obb`, `Ground`)
+//! rather than square to the world.
+//!
 //! The lamps and fires are not light entities: `portal_clip.wesl` lights
 //! each room's geometry by that room's own lamps, so light doesn't pass
 //! through walls into other rooms, and costs the same however many rooms
@@ -50,6 +55,8 @@ use crate::gitlog;
 use crate::layout::{self, *};
 use crate::pcb;
 use crate::player::{EYE_HEIGHT, Player};
+
+mod rotunda;
 
 const SPAWNS_PER_FRAME: usize = 2;
 /// Directory listings read per frame while exploring the known rooms.
@@ -91,9 +98,9 @@ const LABEL_RANGE: f32 = 16.0;
 const MAX_EDGES: usize = 11;
 /// `vec4`s per cell for its lights in the shader's buffer, after its window:
 /// two rows of lamps (first lamp and count, step to the next and which lamp
-/// blinks) and a fire
-/// (position and phase, whether there is one).
-const LIGHT_ROWS: usize = 6;
+/// blinks), a fire (position and phase, whether there is one) and two rings
+/// of lights (see [`RingLight::rows`]).
+const LIGHT_ROWS: usize = 12;
 /// `vec4`s per cell in the shader's buffer: its window (a header and the
 /// edges) and its lights. Must match `portal_clip.wesl`.
 const SLOT_STRIDE: usize = MAX_EDGES + 1 + LIGHT_ROWS;
@@ -200,6 +207,9 @@ struct Spawned {
     /// The room's fire, likewise: its position and flicker phase, and
     /// whether there is one.
     fire: [[f32; 4]; 2],
+    /// The room's rings of lights, likewise: its lamps, if they hang in a
+    /// ring, and the spotlights on its pile of commits.
+    rings: [[[f32; 4]; 3]; 2],
     /// Window slots of the room's and corridor's meshes (`MeshTag`).
     room_slot: u32,
     corridor_slot: u32,
@@ -272,7 +282,7 @@ fn link_child(
     let child = &door.entry.path;
     let child_place = parent_place.compose(door.child_place);
     let (room, corridor) = (Cell::Room(child.clone()), Cell::Corridor(child.clone()));
-    let outward = Place::rotate(parent_place.quarter, door.outward);
+    let outward = parent_place.rotate(door.outward);
     // `into_a` is the normal into `a`; the wall spans `corners` (one of its
     // surfaces) to `corners + thickness`.
     let mut add = |a: Cell, b: Cell, corners: [Vec3; 4], thickness: Vec3, into_a: Vec3| {
@@ -303,7 +313,7 @@ fn link_child(
     add(Cell::Room(parent.to_path_buf()), corridor.clone(), outer, outward * WALL_T, -outward);
     // The child's entrance is at its local origin, facing +z (into the corridor).
     let inner = doorway_corners(child_place, Vec3::ZERO, Vec3::Z);
-    let into_corridor = Place::rotate(child_place.quarter, Vec3::Z);
+    let into_corridor = child_place.rotate(Vec3::Z);
     add(corridor, room, inner, into_corridor * WALL_T, into_corridor);
     corners_aabb(&outer).distance(pos)
 }
@@ -425,9 +435,7 @@ impl Explorer {
         pl.doors
             .iter()
             .filter(|o| {
-                o.wall == door.wall
-                    && (o.point.z - door.point.z).abs() < 0.01
-                    && o.floor > door.floor
+                (o.point - door.point).xz().length() < 0.01 && o.floor > door.floor
             })
             .map(|o| o.floor - door.floor)
             .min()
@@ -450,24 +458,36 @@ impl Explorer {
     }
 }
 
-/// Root entity of a spawned room.
+/// Root entity of a spawned room, with the room's path.
 #[derive(Component)]
-pub struct RoomGeom;
+pub struct RoomGeom(pub PathBuf);
 
 /// World-space collision boxes of a room.
 #[derive(Component)]
-pub struct Solids(pub Vec<Aabb>);
+pub struct Solids(pub Vec<Obb>);
 
-/// World-space surfaces the player can stand on.
+/// The surfaces of a room the player can stand on, in the room's own
+/// space, and where the room is.
 #[derive(Component)]
-pub struct Ground(pub Vec<Surface>);
+pub struct Ground {
+    pub place: Place,
+    pub surfaces: Vec<Surface>,
+}
+
+impl Ground {
+    /// Heights of the surfaces under (or over) the world position `p`.
+    pub fn heights_at(&self, p: Vec3) -> impl Iterator<Item = f32> + '_ {
+        let local = self.place.to_local(p).xz();
+        self.surfaces.iter().filter_map(move |s| s.height_at(local)).map(|h| h + self.place.pos.y)
+    }
+}
 
 /// Something the player can look at.
 #[derive(Component)]
 pub struct Interactable {
     pub kind: InteractKind,
     pub entry: FsEntry,
-    pub bounds: Aabb,
+    pub bounds: Obb,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -524,6 +544,8 @@ struct Assets3d {
     /// and a puff of smoke one metre across.
     tongue: Handle<Mesh>,
     puff: Handle<Mesh>,
+    /// The statues of a repository's authors.
+    marble: Mat,
     /// The open README on its plinth: its pages and its cover.
     paper: Mat,
     leather: Mat,
@@ -606,6 +628,7 @@ fn setup_assets(
         smoke: Handle::default(),
         tongue: meshes.add(tongue_mesh()),
         puff: meshes.add(boxes_mesh(&[(Transform::IDENTITY, [1.0; 4])])),
+        marble: mat(Color::srgb(0.84, 0.82, 0.78), 0.45),
         paper: mat(Color::srgb(0.93, 0.89, 0.78), 0.9),
         leather: mat(Color::srgb(0.33, 0.07, 0.06), 0.55),
         book: mat(Color::WHITE, 0.85),
@@ -666,10 +689,6 @@ fn setup_assets(
     commands.insert_resource(ClearColor(Color::srgb(0.02, 0.02, 0.03)));
 }
 
-fn room_walkable(l: &RoomLayout, place: Place, floors: usize) -> [Aabb; 2] {
-    l.walkable_local(floors).map(|(a, b)| place.aabb(a, b))
-}
-
 fn feet(player: &Transform) -> Vec3 {
     player.translation - Vec3::Y * EYE_HEIGHT
 }
@@ -682,9 +701,7 @@ fn detect_current(mut explorer: ResMut<Explorer>, player: Single<&Transform, Wit
         else {
             return false;
         };
-        room_walkable(l, *place, explorer.free_floors(path, l))
-            .iter()
-            .any(|b| b.contains_xz(pos) && pos.y >= b.min.y - 0.3 && pos.y < b.max.y)
+        l.contains(place.to_local(pos), explorer.free_floors(path, l))
     };
     if inside(&explorer, &explorer.current) {
         return;
@@ -877,7 +894,7 @@ fn cull_rooms(
     // Start in the current room, or its corridor if the camera is in that.
     let cur = explorer.current.as_path();
     let in_corridor = explorer.cached_layout(cur).zip(explorer.places.get(cur)).is_some_and(
-        |(l, place)| l.has_corridor() && room_walkable(l, *place, 1)[1].contains_xz(eye),
+        |(l, place)| l.in_corridor(place.to_local(eye)),
     );
     let start = if in_corridor {
         Cell::Corridor(cur.to_path_buf())
@@ -931,7 +948,8 @@ fn cull_rooms(
     // The windows and lights for the shader. The cell the camera is in
     // isn't clipped.
     let mut data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
-    let mut write = |slot: u32, cell: Cell, lights: [[f32; 4]; LIGHT_ROWS]| {
+    let mut write = |slot: u32, cell: Cell, lights: [[[f32; 4]; 2]; 3], rings: [[[f32; 4]; 3]; 2]| {
+        let lights: Vec<[f32; 4]> = lights.into_iter().flatten().chain(rings.into_iter().flatten()).collect();
         if slot == 0 {
             return;
         }
@@ -943,12 +961,12 @@ fn cull_rooms(
     };
     const NONE: [[f32; 4]; 2] = [[0.0; 4]; 2];
     for (path, s) in &explorer.spawned {
-        let [l0, l1] = s.lamps;
-        let [f0, f1] = s.fire;
-        write(s.room_slot, Cell::Room(path.clone()), [l0, l1, NONE[0], NONE[1], f0, f1]);
-        // A corridor is lit from both ends: by its room and by the parent.
-        let [p0, p1] = path.parent().and_then(|p| explorer.spawned.get(p)).map_or(NONE, |p| p.lamps);
-        write(s.corridor_slot, Cell::Corridor(path.clone()), [l0, l1, p0, p1, NONE[0], NONE[1]]);
+        write(s.room_slot, Cell::Room(path.clone()), [s.lamps, NONE, s.fire], s.rings);
+        // A corridor is lit from both ends: by its room's lamps and by
+        // the parent's.
+        let parent = path.parent().and_then(|p| explorer.spawned.get(p));
+        let (lamps, ring) = parent.map_or((NONE, [[0.0; 4]; 3]), |p| (p.lamps, p.rings[0]));
+        write(s.corridor_slot, Cell::Corridor(path.clone()), [s.lamps, lamps, NONE], [s.rings[0], ring]);
     }
     if data != clip.data
         && let Some(mut buffer) = buffers.get_mut(&clip.buffer)
@@ -1120,7 +1138,12 @@ struct Builder {
     /// The round tops of arched doorways, and those in the corridor.
     arches: Vec<(Arch, Mat)>,
     corridor_arches: Vec<(Arch, Mat)>,
-    solids: Vec<Aabb>,
+    /// Flat faces that aren't sides of boxes.
+    quads: Vec<(Quad, Mat)>,
+    solids: Vec<Obb>,
+    /// The room's lamps, if they hang in a ring, and the spotlights on its
+    /// pile of commits.
+    rings: [Option<RingLight>; 2],
     labels: Vec<(Vec3, String, LabelStyle)>,
     /// Where the fireplace's light goes, if the room has one.
     fire: Option<Vec3>,
@@ -1145,8 +1168,57 @@ impl Builder {
             mat.clone(),
         ));
         if solid {
-            self.solids.push(self.place.aabb(min, max));
+            self.solids.push(self.place.boxed(min, max));
         }
+    }
+
+    /// Adds a box given by its min/max corners in `frame`, which is in
+    /// room space.
+    fn block_in(&mut self, frame: Place, min: Vec3, max: Vec3, mat: &Mat, solid: bool) {
+        if frame.is_square() {
+            // Still square to the room: exactly so.
+            let b = frame.aabb(min, max);
+            return self.block(b.min, b.max, mat, solid);
+        }
+        let size = max - min;
+        if size.min_element() <= 0.0 {
+            return;
+        }
+        let target = if self.in_corridor { &mut self.corridor } else { &mut self.meshes };
+        target.push((
+            Transform::from_translation(frame.apply((min + max) / 2.0))
+                .with_rotation(frame.rotation())
+                .with_scale(size),
+            mat.clone(),
+        ));
+        if solid {
+            self.solid_in(frame, min, max);
+        }
+    }
+
+    /// Something to walk into: a box given as for `block_in`.
+    fn solid_in(&mut self, frame: Place, min: Vec3, max: Vec3) {
+        self.solids.push(self.place.compose(frame).boxed(min, max));
+    }
+
+    /// A box-shaped beam `thick` high and `wide` across, from one point to
+    /// another (room space), which needn't be level with each other.
+    fn beam(&mut self, mat: &Mat, from: Vec3, to: Vec3, thick: f32, wide: f32) {
+        let along = to - from;
+        let level = along.xz().length();
+        let rotation = Quat::from_rotation_y((-along.z).atan2(along.x)) * Quat::from_rotation_z(along.y.atan2(level));
+        self.meshes.push((
+            Transform::from_translation((from + to) / 2.0)
+                .with_rotation(rotation)
+                .with_scale(Vec3::new(along.length(), thick, wide)),
+            mat.clone(),
+        ));
+    }
+
+    /// A flat face with the given corners, in order round it, seen from
+    /// the side `normal` points to.
+    fn quad(&mut self, mat: &Mat, corners: [Vec3; 4], normal: Vec3) {
+        self.quads.push((Quad { corners, normals: [normal; 4] }, mat.clone()));
     }
 
     fn label(&mut self, local: Vec3, text: String) {
@@ -1215,7 +1287,7 @@ impl Builder {
         // Top rail, which also stands for the whole railing in collisions.
         self.block(pt(from, RAIL_H - 0.07, -0.05), pt(to, RAIL_H, 0.05), mat, false);
         let (lo, hi) = (pt(from, 0.0, -0.05), pt(to, RAIL_H, 0.05));
-        self.solids.push(self.place.aabb(lo.min(hi), lo.max(hi)));
+        self.solids.push(self.place.boxed(lo.min(hi), lo.max(hi)));
         // Balusters.
         let n = ((to - from) / 0.9).ceil().max(1.0) as usize;
         let posts = if end_posts { 0..=n } else { 1..=n.saturating_sub(1) };
@@ -1401,7 +1473,9 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         in_corridor: false,
         arches: Vec::new(),
         corridor_arches: Vec::new(),
+        quads: Vec::new(),
         solids: Vec::new(),
+        rings: [None; 2],
         labels: Vec::new(),
         fire: None,
         blink: None,
@@ -1424,91 +1498,108 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     let z_n = if open_n.is_some() { -d } else { -d - t };
     let z_s = if open_s.is_some() { 0.0 } else { t };
 
-    // Floor and ceiling.
-    b.block(
-        Vec3::new(-hw - t, -0.1, z_n),
-        Vec3::new(hw + t, 0.0, z_s),
-        &assets.floor,
-        false,
-    );
-    b.block(
-        Vec3::new(-hw - t, top, z_n),
-        Vec3::new(hw + t, top + 0.1, z_s),
-        &assets.ceiling,
-        false,
-    );
-
-    // Walls, one band per floor, with that floor's doorways.
-    let doors = |w: Wall, floor: usize| -> Vec<f32> {
-        l.doors
-            .iter()
-            .filter(|dr| dr.wall == w && dr.floor == floor && dr.open.is_none())
-            .map(|dr| if w == Wall::North { dr.point.x } else { dr.point.z })
-            .collect()
-    };
-    let no_doors: Vec<f32> = vec![];
-    let entrance: Vec<f32> = if l.has_corridor() { vec![0.0] } else { vec![] };
-    // Skirting along the side walls stops short of an end wall's own, but
-    // runs right up to an open end.
-    let sk_n = -d + if open_n.is_some() { 0.0 } else { 0.03 };
-    let sk_s = if open_s.is_some() { 0.0 } else { -0.03 };
-    let has_stairs = l.has_stairs();
-    // Stretches of the west wall that get skirting: not inside the stairwell.
-    let (well_n, well_s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
-    let west_skirting: Vec<(f32, f32)> = if has_stairs {
-        vec![(sk_n, well_n), (well_s, sk_s)]
-    } else {
-        vec![(sk_n, sk_s)]
-    };
-    for floor in 0..floors {
-        let y0 = floor as f32 * FLOOR_H;
-        let band = if floor + 1 == floors { top - y0 } else { FLOOR_H };
-        let south = if floor == 0 { &entrance } else { &no_doors };
-        let (north, east, west) = (
-            doors(Wall::North, floor),
-            doors(Wall::East, floor),
-            doors(Wall::West, floor),
-        );
-        match open_s {
-            Some(open) => b.end_stubs(&wall, y0, band, 0.0, t, hw, open),
-            None => b.wall(&wall, y0, band, true, true, 0.0, t, -hw - t, hw + t, south),
-        }
-        match open_n {
-            Some(open) => b.end_stubs(&wall, y0, band, -d - t, -d, hw, open),
-            None => b.wall(&wall, y0, band, true, true, -d - t, -d, -hw - t, hw + t, &north),
-        }
-        let above = |w: Wall| if floor + 1 < floors { doors(w, floor + 1) } else { vec![] };
-        let fl = &assets.floor;
-        b.wall_band(&wall, fl, y0, band, false, hw, hw + t, z_n, z_s, &east, &above(Wall::East));
-        b.wall_band(&wall, fl, y0, band, false, -hw - t, -hw, z_n, z_s, &west, &above(Wall::West));
-
-        // Skirting boards, interrupted at doorways. The side strips stop
-        // short of the corners so they never share faces with the end
-        // strips, and the west ones leave out the stairwell.
-        let (k, sh) = (0.03, 0.12);
-        if open_s.is_none() {
-            b.wall(&trim, y0, sh, false, true, -k, 0.0, -hw, hw, south);
-        }
-        if open_n.is_none() {
-            b.wall(&trim, y0, sh, false, true, -d, -d + k, -hw, hw, &north);
-        }
-        if let (0, Some(hz)) = (floor, l.hearth_z) {
-            // The chimney breast stands on the skirting's stretch of wall.
-            let hh = HEARTH_W / 2.0;
-            for (from, to) in [(-d + k, hz - hh), (hz + hh, -k)] {
-                let inside: Vec<f32> = east.iter().copied().filter(|z| *z > from && *z < to).collect();
-                b.wall(&trim, y0, sh, false, false, hw - k, hw, from, to, &inside);
-            }
-        } else {
-            b.wall(&trim, y0, sh, false, false, hw - k, hw, sk_n, sk_s, &east);
-        }
-        for &(from, to) in &west_skirting {
-            let inside: Vec<f32> = west.iter().copied().filter(|z| *z > from && *z < to).collect();
-            b.wall(&trim, y0, sh, false, false, -hw, -hw + k, from, to, &inside);
+    // A round room's shell (and what is in the middle of it) is another
+    // matter altogether.
+    let round = l.round.is_some();
+    if let Some(shape) = &l.round {
+        rotunda::shell(&mut b, assets, l, shape, floors);
+    }
+    for statue in &l.statues {
+        rotunda::statue(&mut b, assets, statue);
+    }
+    if let Some(pile) = &l.pile {
+        for &(min, max) in &pile.solids {
+            b.solids.push(place.boxed(min, max));
         }
     }
 
-    if has_stairs {
+    // Floor and ceiling.
+    if !round {
+        b.block(
+            Vec3::new(-hw - t, -0.1, z_n),
+            Vec3::new(hw + t, 0.0, z_s),
+            &assets.floor,
+            false,
+        );
+        b.block(
+            Vec3::new(-hw - t, top, z_n),
+            Vec3::new(hw + t, top + 0.1, z_s),
+            &assets.ceiling,
+            false,
+        );
+
+        // Walls, one band per floor, with that floor's doorways.
+        let doors = |w: Wall, floor: usize| -> Vec<f32> {
+            l.doors
+                .iter()
+                .filter(|dr| dr.wall == w && dr.floor == floor && dr.open.is_none())
+                .map(|dr| if w == Wall::North { dr.point.x } else { dr.point.z })
+                .collect()
+        };
+        let no_doors: Vec<f32> = vec![];
+        let entrance: Vec<f32> = if l.has_corridor() { vec![0.0] } else { vec![] };
+        // Skirting along the side walls stops short of an end wall's own, but
+        // runs right up to an open end.
+        let sk_n = -d + if open_n.is_some() { 0.0 } else { 0.03 };
+        let sk_s = if open_s.is_some() { 0.0 } else { -0.03 };
+        let has_stairs = l.has_stairs();
+        // Stretches of the west wall that get skirting: not inside the stairwell.
+        let (well_n, well_s) = (STAIR_CENTER_Z - STAIR_HALF, STAIR_CENTER_Z + STAIR_HALF);
+        let west_skirting: Vec<(f32, f32)> = if has_stairs {
+            vec![(sk_n, well_n), (well_s, sk_s)]
+        } else {
+            vec![(sk_n, sk_s)]
+        };
+        for floor in 0..floors {
+            let y0 = floor as f32 * FLOOR_H;
+            let band = if floor + 1 == floors { top - y0 } else { FLOOR_H };
+            let south = if floor == 0 { &entrance } else { &no_doors };
+            let (north, east, west) = (
+                doors(Wall::North, floor),
+                doors(Wall::East, floor),
+                doors(Wall::West, floor),
+            );
+            match open_s {
+                Some(open) => b.end_stubs(&wall, y0, band, 0.0, t, hw, open),
+                None => b.wall(&wall, y0, band, true, true, 0.0, t, -hw - t, hw + t, south),
+            }
+            match open_n {
+                Some(open) => b.end_stubs(&wall, y0, band, -d - t, -d, hw, open),
+                None => b.wall(&wall, y0, band, true, true, -d - t, -d, -hw - t, hw + t, &north),
+            }
+            let above = |w: Wall| if floor + 1 < floors { doors(w, floor + 1) } else { vec![] };
+            let fl = &assets.floor;
+            b.wall_band(&wall, fl, y0, band, false, hw, hw + t, z_n, z_s, &east, &above(Wall::East));
+            b.wall_band(&wall, fl, y0, band, false, -hw - t, -hw, z_n, z_s, &west, &above(Wall::West));
+
+            // Skirting boards, interrupted at doorways. The side strips stop
+            // short of the corners so they never share faces with the end
+            // strips, and the west ones leave out the stairwell.
+            let (k, sh) = (0.03, 0.12);
+            if open_s.is_none() {
+                b.wall(&trim, y0, sh, false, true, -k, 0.0, -hw, hw, south);
+            }
+            if open_n.is_none() {
+                b.wall(&trim, y0, sh, false, true, -d, -d + k, -hw, hw, &north);
+            }
+            if let (0, Some(hz)) = (floor, l.hearth_z) {
+                // The chimney breast stands on the skirting's stretch of wall.
+                let hh = HEARTH_W / 2.0;
+                for (from, to) in [(-d + k, hz - hh), (hz + hh, -k)] {
+                    let inside: Vec<f32> = east.iter().copied().filter(|z| *z > from && *z < to).collect();
+                    b.wall(&trim, y0, sh, false, false, hw - k, hw, from, to, &inside);
+                }
+            } else {
+                b.wall(&trim, y0, sh, false, false, hw - k, hw, sk_n, sk_s, &east);
+            }
+            for &(from, to) in &west_skirting {
+                let inside: Vec<f32> = west.iter().copied().filter(|z| *z > from && *z < to).collect();
+                b.wall(&trim, y0, sh, false, false, -hw, -hw + k, from, to, &inside);
+            }
+        }
+
+    }
+    if !round && l.has_stairs() {
         build_stairwell(&mut b, assets, l, floors, top);
     }
     if let Some(hz) = l.hearth_z {
@@ -1523,7 +1614,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     // Railings along the edges of the open centre.
     let a = l.atrium_half();
     let (z_lo, z_hi) = (-d + GALLERY_W, -GALLERY_W);
-    for floor in 1..floors {
+    for floor in 1..if round { 0 } else { floors } {
         let y = floor as f32 * FLOOR_H;
         for (lo, hi) in l.gallery_rects() {
             b.block(
@@ -1587,7 +1678,11 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     // (in the south wall, whose inner face is z = 0).
     let entrance_frame = l.has_corridor().then_some((Vec3::ZERO, Vec3::Z, l.arched));
     let subfolder_doors = l.doors.iter().filter(|dr| dr.floor < floors && dr.open.is_none());
-    let frames = subfolder_doors.clone().map(|dr| (dr.point, dr.outward, dr.arched)).chain(entrance_frame);
+    let frames = subfolder_doors
+        .clone()
+        .map(|dr| (dr.point, dr.outward, dr.arched))
+        .chain(entrance_frame)
+        .filter(|_| !round);
     for (point, outward, arched) in frames {
         let side = Vec3::new(outward.z, 0.0, -outward.x).abs();
         let depth_axis = outward.abs();
@@ -1634,10 +1729,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         let hu = UNIT_W / 2.0;
         let hd = u.kind.depth() / 2.0;
         let h = u.kind.height();
-        let piece = |b: &mut Builder, min: Vec3, max: Vec3| {
-            let (p0, p1) = (u.place.apply(min), u.place.apply(max));
-            b.block(p0.min(p1), p0.max(p1), &wood, false);
-        };
+        let piece = |b: &mut Builder, min: Vec3, max: Vec3| b.block_in(u.place, min, max, &wood, false);
         for s in [-1.0, 1.0] {
             piece(
                 &mut b,
@@ -1661,11 +1753,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
                 Vec3::new(hu, y + BOARD_T / 2.0, hd),
             );
         }
-        let (p0, p1) = (
-            u.place.apply(Vec3::new(-hu - 0.02, 0.0, -hd)),
-            u.place.apply(Vec3::new(hu + 0.02, h, hd)),
-        );
-        b.solids.push(place.aabb(p0.min(p1), p0.max(p1)));
+        b.solid_in(u.place, Vec3::new(-hu - 0.02, 0.0, -hd), Vec3::new(hu + 0.02, h, hd));
         if let Some(label) = &u.label {
             b.label(u.place.pos + Vec3::Y * (h + 0.25), label.clone());
         }
@@ -1684,6 +1772,8 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         before: 0,
         after: 0,
     });
+    // A round room's lamps hang in a ring instead (see `rotunda::shell`).
+    let row = if round { LampRow { count: 0, before: 0, after: 0, ..row } } else { row };
     let mut lights = Vec::new();
     for i in -(row.before as i32)..(row.count + row.after) as i32 {
         let (x, z) = (row.x, row.z + row.step * i as f32);
@@ -1698,7 +1788,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     // and which lamp depends on the room's path alone.
     let age = l.avg_age_days.unwrap_or(0.0);
     let seed = l.path.to_string_lossy();
-    if age > COBWEB_DAYS {
+    if age > COBWEB_DAYS && !round {
         // Only corners that have both their walls.
         let ends = [(open_n.is_none(), -d, 1.0), (open_s.is_none(), 0.0, -1.0)];
         let corners: Vec<(Vec3, Vec3, Vec3)> = ends
@@ -1760,7 +1850,9 @@ fn spawn_room(
         corridor,
         arches,
         corridor_arches,
+        quads,
         solids,
+        rings,
         labels,
         fire,
         blink,
@@ -1771,9 +1863,9 @@ fn spawn_room(
     } = b;
     let root = commands
         .spawn((
-            RoomGeom,
+            RoomGeom(l.path.clone()),
             Solids(solids),
-            Ground(l.surfaces_local(floors).iter().map(|s| s.placed(place)).collect()),
+            Ground { place, surfaces: l.surfaces_local(floors) },
             place.transform(),
             Visibility::default(),
         ))
@@ -1787,7 +1879,7 @@ fn spawn_room(
     let mut random: [Vec<_>; 2] = default();
     let mut circuits = Vec::new();
     for book in &l.books {
-        let tf = Transform::from_translation(book.center).with_scale(book.size);
+        let tf = book.place.transform().with_scale(book.size);
         // The random devices' books are meshes of their own, coloured by
         // their material, which changes hue over time.
         let entry = &book.entry;
@@ -1831,11 +1923,13 @@ fn spawn_room(
         }
     }
 
-    let mut spawn_meshes = |mut groups: Groups, arches: Vec<(Arch, Mat)>, prisms: &[Prism], slot: u32| {
-        // Arches go into the mesh of their material's boxes, prisms into
-        // that of the painted ones.
-        let prism_mat = (!prisms.is_empty()).then_some(&assets.book);
-        for mat in arches.iter().map(|(_, mat)| mat).chain(prism_mat) {
+    type Faces = (Vec<(Arch, Mat)>, Vec<(Quad, Mat)>);
+    let mut spawn_meshes = |mut groups: Groups, (arches, quads): Faces, painted: (&[Prism], &[Face]), slot: u32| {
+        // Arches and other faces go into the mesh of their material's
+        // boxes, prisms and coloured faces into that of the painted ones.
+        let (prisms, faces) = painted;
+        let prism_mat = (!prisms.is_empty() || !faces.is_empty()).then_some(&assets.book);
+        for mat in arches.iter().map(|(_, mat)| mat).chain(quads.iter().map(|(_, mat)| mat)).chain(prism_mat) {
             if !groups.iter().any(|(m, _)| m == mat) {
                 groups.push((mat.clone(), Vec::new()));
             }
@@ -1851,9 +1945,17 @@ fn spawn_room(
                     for (arch, _) in arches.iter().filter(|(_, m)| *m == mat) {
                         buf.push_arch(arch, [1.0; 4]);
                     }
+                    for (quad, _) in quads.iter().filter(|(_, m)| *m == mat) {
+                        let uvs = quad.corners.map(|c| Vec2::new(c.x + c.z, c.y));
+                        buf.quad(quad.corners, quad.normals, uvs, [1.0; 4]);
+                    }
                     if mat == assets.book {
                         for prism in prisms {
                             buf.push_prism(prism);
+                        }
+                        for face in faces {
+                            let uvs = face.corners.map(|c| Vec2::new(c.x + c.z, c.y));
+                            buf.quad(face.corners, [face.normal; 4], uvs, face.color.to_linear().to_f32_array());
                         }
                     }
                     p.spawn((
@@ -1865,8 +1967,8 @@ fn spawn_room(
             })
             .id()
     };
-    let meshes = spawn_meshes(groups, arches, &l.prisms, room_slot);
-    let corridor = spawn_meshes(group_by_material(corridor), corridor_arches, &[], corridor_slot);
+    let meshes = spawn_meshes(groups, (arches, quads), (&l.prisms, &l.faces), room_slot);
+    let corridor = spawn_meshes(group_by_material(corridor), (corridor_arches, Vec::new()), (&[], &[]), corridor_slot);
     // The moving parts of the fire, each an entity of its own (see
     // `animate_fires`).
     commands.entity(meshes).with_children(|p| {
@@ -1915,10 +2017,11 @@ fn spawn_room(
             [
                 row(place.apply(first), lights.len() as f32),
                 // One more than the blinking lamp's number, or none.
-                row(Place::rotate(place.quarter, step), blink.map_or(0.0, |i| i as f32 + 1.0)),
+                row(place.rotate(step), blink.map_or(0.0, |i| i as f32 + 1.0)),
             ]
         }
     };
+    let rings = rings.map(|ring| ring.map_or([[0.0; 4]; 3], |ring| ring.rows(place)));
     let fire = fire.map_or([[0.0; 4]; 2], |at| {
         // A phase, so neighbouring fires don't flicker in step.
         let phase = at.z * 1.37 + place.pos.x * 0.71;
@@ -1930,7 +2033,7 @@ fn spawn_room(
             p.spawn(Interactable {
                 kind: InteractKind::Book,
                 entry: book.entry.clone(),
-                bounds: place.aabb(book.center - book.size / 2.0, book.center + book.size / 2.0),
+                bounds: place.compose(book.place).boxed(-book.size / 2.0, book.size / 2.0),
             });
         }
         if let Some(readme) = &l.readme {
@@ -1938,26 +2041,25 @@ fn spawn_room(
             p.spawn(Interactable {
                 kind: InteractKind::Book,
                 entry: readme.entry.clone(),
-                bounds: place.aabb(lo, hi),
+                bounds: place.boxed(lo, hi),
             });
         }
         for mark in &l.marks {
             p.spawn(Interactable {
                 kind: InteractKind::Commit,
                 entry: mark.entry.clone(),
-                bounds: place.aabb(mark.min, mark.max),
+                bounds: place.boxed(mark.min, mark.max),
             });
         }
         // Invisible targets in each doorway so the HUD can describe the folder.
         for dr in l.doors.iter().filter(|dr| dr.floor < floors && dr.open.is_none()) {
-            let side = Vec3::new(dr.outward.z, 0.0, -dr.outward.x).abs();
-            let c = dr.point + dr.outward * (WALL_T / 2.0) + Vec3::Y * DOOR_H / 2.0;
-            let half =
-                side * DOOR_W / 2.0 + dr.outward.abs() * (WALL_T / 2.0) + Vec3::Y * DOOR_H / 2.0;
             p.spawn(Interactable {
                 kind: InteractKind::Doorway,
                 entry: dr.entry.clone(),
-                bounds: place.aabb(c - half, c + half),
+                bounds: place.compose(dr.frame()).boxed(
+                    Vec3::new(-DOOR_W / 2.0, 0.0, -WALL_T),
+                    Vec3::new(DOOR_W / 2.0, DOOR_H, 0.0),
+                ),
             });
         }
     });
@@ -2025,6 +2127,7 @@ fn spawn_room(
         corridor,
         lamps,
         fire,
+        rings,
         room_slot,
         corridor_slot,
     }
@@ -2052,6 +2155,54 @@ fn boxes_mesh(boxes: &[(Transform, [f32; 4])]) -> Mesh {
         buf.push_box(tf, *color);
     }
     buf.finish()
+}
+
+/// A flat face that isn't a side of a box: its corners in order round it,
+/// and which way it faces at each.
+#[derive(Clone, Copy, Debug)]
+struct Quad {
+    corners: [Vec3; 4],
+    normals: [Vec3; 4],
+}
+
+/// Lights evenly spaced round a ring, in room space: a round room's lamps,
+/// or the spotlights on its pile of commits.
+#[derive(Clone, Copy, Debug)]
+struct RingLight {
+    /// Middle of the ring, on the floor.
+    centre: Vec3,
+    count: usize,
+    radius: f32,
+    /// Height of the lights above the floor.
+    height: f32,
+    /// Bearing of the first light.
+    first: f32,
+    /// For spotlights: the height above `centre` they are aimed at, the
+    /// cosines of the angles from their axis at which their light ends
+    /// and at which it is full, and how bright they are.
+    spot: Option<[f32; 4]>,
+}
+
+impl RingLight {
+    /// Where light `i` is.
+    fn at(&self, i: usize) -> Vec3 {
+        let bearing = self.first + i as f32 * std::f32::consts::TAU / self.count as f32;
+        self.centre + bearing_dir(bearing) * self.radius + Vec3::Y * self.height
+    }
+
+    /// The ring as in the shader's buffer, for a room at `place`: its
+    /// centre in world space and the number of lights; its radius and
+    /// height, the angle of the first light from +x towards +z, and whether
+    /// they are spotlights; and what `spot` says of those.
+    fn rows(&self, place: Place) -> [[f32; 4]; 3] {
+        let c = place.apply(self.centre);
+        let to_first = place.rotate(bearing_dir(self.first));
+        [
+            [c.x, c.y, c.z, self.count as f32],
+            [self.radius, self.height, to_first.z.atan2(to_first.x), self.spot.is_some() as u8 as f32],
+            self.spot.unwrap_or_default(),
+        ]
+    }
 }
 
 /// The round top of an arched doorway: a half circle of radius [`ARCH_R`]
@@ -2395,7 +2546,7 @@ fn build_fireplace(b: &mut Builder, assets: &Assets3d, hw: f32, hz: f32, breast_
     b.block(Vec3::new(back, 0.0, hz - oh), Vec3::new(hw, open_h, hz + oh), soot, false);
     b.block(Vec3::new(front, 0.0, hz - oh), Vec3::new(back, base, hz + oh), soot, false);
     // The whole breast is solid: no walking into the fire.
-    b.solids.push(b.place.aabb(Vec3::new(front, 0.0, hz - hh), Vec3::new(hw, breast_top, hz + hh)));
+    b.solids.push(b.place.boxed(Vec3::new(front, 0.0, hz - hh), Vec3::new(hw, breast_top, hz + hh)));
 
     // Hearthstone, a step to stand on (see `RoomLayout::surfaces_local`).
     let inset = HEARTH_STONE_INSET;
@@ -2555,7 +2706,7 @@ fn build_lectern(b: &mut Builder, assets: &Assets3d, readme: &Readme) {
     tilted(b, Vec3::new(-OPEN_BOOK_HALF.x, 0.0, ledge), Vec3::new(OPEN_BOOK_HALF.x, 0.03, ledge + 0.03));
     let half = Vec3::new(PLINTH_HALF.x, 0.0, PLINTH_HALF.y);
     let rise = PLINTH_HALF.y * PLINTH_TILT.sin();
-    b.solids.push(b.place.aabb(p - half, p + half + Vec3::Y * (PLINTH_H + rise)));
+    b.solids.push(b.place.boxed(p - half, p + half + Vec3::Y * (PLINTH_H + rise)));
 
     // The book. Pieces of each half are given in the half's own frame: x
     // outwards from the spine, y up from the cover's underside.
@@ -2618,8 +2769,8 @@ fn build_stairwell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, floors: u
 
     // Nothing can be walked through between the stairs and the gallery
     // beside them, at any height, nor into the back of the first flight.
-    b.solids.push(b.place.aabb(Vec3::new(x1, 0.0, n), Vec3::new(x1 + STAIR_RAIL_T, top, s)));
-    b.solids.push(b.place.aabb(Vec3::new(x0, 0.0, n), Vec3::new(x1, FLOOR_H - 1.0, n + 0.15)));
+    b.solids.push(b.place.boxed(Vec3::new(x1, 0.0, n), Vec3::new(x1 + STAIR_RAIL_T, top, s)));
+    b.solids.push(b.place.boxed(Vec3::new(x0, 0.0, n), Vec3::new(x1, FLOOR_H - 1.0, n + 0.15)));
 
     // Sloping parts follow the line through the steps' inner corners,
     // which rises by FLOOR_H along the flight; heights below are relative
@@ -2765,6 +2916,7 @@ mod tests {
             smoke: Handle::default(),
             tongue: Handle::default(),
             puff: Handle::default(),
+            marble: Handle::default(),
             paper: Handle::default(),
             leather: Handle::default(),
             book: Handle::default(),
@@ -2988,6 +3140,74 @@ mod tests {
                 // The underside faces the middle of the doorway.
                 let under = Vec3::from(buf.normals[0]);
                 assert!(under.dot(Vec3::from(buf.positions[0]) - centre) < 0.0);
+            }
+        }
+    }
+
+    /// A round room's wall keeps the player in all the way round and on
+    /// every floor, except in the doorways, which can be walked through;
+    /// the pile in the middle is solid too.
+    #[test]
+    fn round_rooms_are_closed_all_round() {
+        for rooms in [0, 4, 19] {
+            let Some(l) = layout::tests::repo_room(300, 3, 100, rooms) else { return };
+            let shape = l.round.as_ref().expect("not round");
+            let (b, lights) = build_room(&test_assets(), &l, Place::IDENTITY, l.floors);
+            assert!(lights.is_empty() && b.rings.iter().all(Option::is_some));
+            let finite = |tf: &Transform| tf.translation.is_finite() && tf.scale.is_finite() && tf.rotation.is_finite();
+            assert!(b.meshes.iter().chain(&b.corridor).all(|(tf, _)| finite(tf)));
+            assert!(b.quads.iter().all(|(q, _)| q.corners.iter().chain(&q.normals).all(|v| v.is_finite())));
+            // Whether a player standing at `p` (at their feet) is in
+            // something solid, as `player::move_step` has it.
+            let blocked = |p: Vec3| {
+                b.solids.iter().any(|s| {
+                    let q = s.frame.to_local(p);
+                    let (q, min, max) = (q.xz(), s.min.xz() - 0.3, s.max.xz() + 0.3);
+                    s.max.y > p.y - s.frame.pos.y + 0.6
+                        && s.min.y < p.y - s.frame.pos.y + 1.9
+                        && q.cmpgt(min).all()
+                        && q.cmplt(max).all()
+                })
+            };
+            for level in 0..l.floors {
+                let y = level as f32 * FLOOR_H;
+                let doors: Vec<Place> = l
+                    .doors
+                    .iter()
+                    .filter(|d| d.floor == level)
+                    .map(Door::frame)
+                    .chain((level == 0).then_some(Place::new(Vec3::ZERO, 2)))
+                    .collect();
+                for i in 0..1440 {
+                    let bearing = i as f32 / 1440.0 * std::f32::consts::TAU;
+                    let p = shape.centre + bearing_dir(bearing) * (shape.radius - 0.02) + Vec3::Y * y;
+                    let in_door = doors.iter().any(|d| d.to_local(p).x.abs() < DOOR_W / 2.0);
+                    assert!(in_door || blocked(p), "{rooms} rooms, floor {level}: a way out at {bearing}");
+                }
+                for d in &doors {
+                    for z in [0.5, 0.0, -0.15, -WALL_T] {
+                        let p = d.apply(Vec3::new(0.0, 0.0, z));
+                        assert!(!blocked(p), "{rooms} rooms, floor {level}: doorway blocked");
+                    }
+                }
+            }
+            let pile = l.pile.as_ref().unwrap();
+            assert!(blocked(pile.centre) && !blocked(pile.centre + Vec3::X * (pile.radius + 0.7)));
+        }
+    }
+
+    /// The lights of a ring are where the shader, which is given the ring
+    /// in world space, takes them to be.
+    #[test]
+    fn ring_lights_are_placed_as_the_shader_has_them() {
+        let ring = RingLight { centre: Vec3::new(1.0, 0.0, -9.0), count: 6, radius: 4.0, height: 5.0, first: 0.4, spot: None };
+        for place in [Place::IDENTITY, Place::new(Vec3::new(3.0, 4.8, 2.0), 3), Place::turned(Vec3::new(-7.0, 0.0, 1.0), 1.1)] {
+            let [c, shape, _] = ring.rows(place);
+            assert_eq!(c[3], 6.0);
+            for i in 0..ring.count {
+                let angle = shape[2] + i as f32 * std::f32::consts::TAU / 6.0;
+                let at = Vec3::new(c[0] + shape[0] * angle.cos(), c[1] + shape[1], c[2] + shape[0] * angle.sin());
+                assert!(at.abs_diff_eq(place.apply(ring.at(i)), 1e-4), "light {i}");
             }
         }
     }

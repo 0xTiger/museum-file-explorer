@@ -29,7 +29,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use bevy::prelude::*;
 
@@ -253,6 +253,164 @@ pub fn count(repo: &Path) -> Option<usize> {
     None
 }
 
+/// Most commits read for the pile in a repository's room and to count each
+/// author's: the newest ones. Each of them gets a cube.
+pub const PILE_MAX: usize = 200_000;
+
+/// How large a repository is, by its number of commits, which decides what
+/// its room is like (see `layout::compute`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepoSize {
+    Small,
+    Medium,
+    Large,
+    Massive,
+}
+
+impl RepoSize {
+    pub fn of(commits: usize) -> RepoSize {
+        match commits {
+            0..50 => RepoSize::Small,
+            50..200 => RepoSize::Medium,
+            200..1000 => RepoSize::Large,
+            _ => RepoSize::Massive,
+        }
+    }
+}
+
+/// A commit as the pile in its repository's room shows it.
+pub struct PileCommit {
+    pub short: String,
+    pub author: String,
+    date: String,
+    pub refs: String,
+    subject: String,
+}
+
+impl PileCommit {
+    /// What the HUD says of it.
+    pub fn info(&self) -> String {
+        let mut info = format!("{} {}\n{}  {}", self.short, self.subject, self.author, self.date);
+        if !self.refs.is_empty() {
+            info += &format!("\n({})", self.refs);
+        }
+        info
+    }
+}
+
+/// What a repository's room is made from.
+pub struct Stats {
+    /// How many commits there are.
+    pub count: usize,
+    /// Them, newest first, up to [`PILE_MAX`].
+    pub commits: Vec<PileCommit>,
+    /// The authors and how many commits each made, most first.
+    pub authors: Vec<(String, usize)>,
+}
+
+/// Something git is asked for in the background.
+pub enum Known<T> {
+    Pending,
+    /// Git failed.
+    Failed,
+    Ready(T),
+}
+
+/// Repositories' [`Stats`] by root, once git has read them (`Some(None)`
+/// if it failed), each with what tells its reading from a later one. Kept
+/// until [`forget`].
+type StatsSlot = (u64, Option<Option<Arc<Stats>>>);
+static STATS: LazyLock<Mutex<HashMap<PathBuf, StatsSlot>>> = LazyLock::new(Mutex::default);
+
+/// The [`Stats`] of `repo`: the first call sets git reading them in the
+/// background.
+pub fn stats(repo: &Path) -> Known<Arc<Stats>> {
+    let mut all = STATS.lock().unwrap();
+    if let Some((_, stats)) = all.get(repo) {
+        return match stats {
+            None => Known::Pending,
+            Some(None) => Known::Failed,
+            Some(Some(stats)) => Known::Ready(stats.clone()),
+        };
+    }
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    all.insert(repo.to_path_buf(), (id, None));
+    let repo = repo.to_path_buf();
+    std::thread::spawn(move || {
+        let stats = read_stats(&repo).map(Arc::new);
+        // Forgotten in the meantime: nobody is waiting for this.
+        if let Some(slot) = STATS.lock().unwrap().get_mut(&repo).filter(|s| s.0 == id) {
+            slot.1 = Some(stats);
+        }
+    });
+    Known::Pending
+}
+
+fn read_stats(repo: &Path) -> Option<Stats> {
+    let count = git(repo, &["rev-list", "--all", "--count"])?.trim().parse().ok()?;
+    let out = git(
+        repo,
+        &[
+            "log",
+            "--all",
+            &format!("--max-count={PILE_MAX}"),
+            "--no-show-signature",
+            "--no-color",
+            "--format=%h%x1f%aN%x1f%ci%x1f%D%x1f%s",
+        ],
+    )?;
+    let mut commits = Vec::new();
+    let mut by_author: HashMap<&str, usize> = HashMap::new();
+    for line in out.lines() {
+        let mut f = line.splitn(5, '\x1f');
+        let (Some(short), Some(author)) = (f.next(), f.next()) else {
+            continue;
+        };
+        *by_author.entry(author).or_default() += 1;
+        let mut next = || f.next().unwrap_or_default().to_owned();
+        commits.push(PileCommit {
+            short: short.to_owned(),
+            author: author.to_owned(),
+            date: next(),
+            refs: next(),
+            subject: next(),
+        });
+    }
+    let mut authors: Vec<(String, usize)> = by_author.into_iter().map(|(a, n)| (a.to_owned(), n)).collect();
+    authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Some(Stats { count, commits, authors })
+}
+
+/// Makes `stats` those of `repo` without asking git.
+#[cfg(test)]
+pub fn set_stats(repo: &Path, stats: Stats) {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    STATS.lock().unwrap().insert(repo.to_path_buf(), (id, Some(Some(Arc::new(stats)))));
+}
+
+/// `count` commits by `authors` authors, for tests: the first author made
+/// most of them.
+#[cfg(test)]
+pub fn fake_stats(count: usize, authors: usize) -> Stats {
+    let name = |i: usize| format!("author {}", if i % 3 == 0 { i / 3 % authors.max(1) } else { 0 });
+    let commits: Vec<PileCommit> = (0..count.min(PILE_MAX))
+        .map(|i| PileCommit {
+            short: format!("{i:07x}"),
+            author: name(i),
+            date: "2026-12-24 10:00:00 +0000".into(),
+            refs: if i == 0 { "HEAD -> main".into() } else { String::new() },
+            subject: "a change".into(),
+        })
+        .collect();
+    let mut by_author: HashMap<String, usize> = HashMap::new();
+    for c in &commits {
+        *by_author.entry(c.author.clone()).or_default() += 1;
+    }
+    let mut authors: Vec<(String, usize)> = by_author.into_iter().collect();
+    authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Stats { count, commits, authors }
+}
+
 /// What the doorway to a history hall says, given its repository's
 /// [`count`].
 pub fn door_label(count: Option<usize>) -> String {
@@ -357,9 +515,10 @@ fn request(repo: &Path, history: &mut History, need: usize) {
 pub fn forget() {
     HISTORIES.lock().unwrap().clear();
     COUNTS.lock().unwrap().clear();
+    STATS.lock().unwrap().clear();
 }
 
-fn entry(name: String, path: PathBuf, kind: EntryKind) -> FsEntry {
+pub fn entry(name: String, path: PathBuf, kind: EntryKind) -> FsEntry {
     FsEntry {
         name,
         path,
@@ -413,7 +572,7 @@ pub fn door(dir: &Path) -> Option<FsEntry> {
 /// Whether a branch named `master` or `main`, here or on a remote, is among
 /// `refs`: a commit's decorations as `git log`'s `%D` lists them
 /// (`HEAD -> main, origin/main, tag: v1`).
-fn is_main(refs: &str) -> bool {
+pub fn is_main(refs: &str) -> bool {
     refs.split(", ").any(|r| {
         let r = r.strip_prefix("HEAD -> ").unwrap_or(r);
         !r.starts_with("tag: ") && matches!(r.rsplit('/').next(), Some("master" | "main"))
@@ -583,31 +742,7 @@ pub fn show(commit: &Path) -> String {
 /// listed its commits, and the next gallery's, the result is `pending`: an
 /// empty room, to be asked for again.
 pub fn layout(path: &Path) -> RoomLayout {
-    let mut l = RoomLayout {
-        path: path.to_path_buf(),
-        width: MIN_ROOM_W,
-        depth: 8.0,
-        has_entrance: true,
-        floors: 1,
-        doors: Vec::new(),
-        hearth_z: None,
-        units: Vec::new(),
-        books: Vec::new(),
-        readme: None,
-        shelf_dirs: 0,
-        books_not_shown: 0,
-        rooms_not_shown: 0,
-        avg_age_days: None,
-        error: None,
-        pending: false,
-        arched: true,
-        entrance: None,
-        lamps: None,
-        paint: Vec::new(),
-        prisms: Vec::new(),
-        marks: Vec::new(),
-        captions: Vec::new(),
-    };
+    let mut l = RoomLayout { arched: true, ..RoomLayout::blank(path) };
     let Some((repo, _, gallery)) = locate(path) else {
         return l;
     };
@@ -660,7 +795,7 @@ pub fn layout(path: &Path) -> RoomLayout {
             wall: Wall::North,
             point: Vec3::new((open.0 + open.1) / 2.0, 0.0, -depth),
             outward: Vec3::NEG_Z,
-            child_place: Place { pos: Vec3::new(next.width() / 2.0 - hw, 0.0, -depth), quarter: 0 },
+            child_place: Place::new(Vec3::new(next.width() / 2.0 - hw, 0.0, -depth), 0),
             floor: 0,
             arched: false,
             open: Some(open),

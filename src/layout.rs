@@ -26,7 +26,18 @@
 //! which never has the stairwell.
 //!
 //! The root of a git repository gets one more doorway, the first, to a hall
-//! showing its history, which is laid out by `gitlog.rs`.
+//! showing its history, which is laid out by `gitlog.rs`, and a heap of
+//! cubes in the middle of the room, one for each commit (see `pile.rs`).
+//! What else it gets depends on how many commits it has:
+//!
+//! * fewer than 50 (small): nothing, but the room is large enough for the
+//!   heap;
+//! * 50 or more (medium), 200 or more (large), 1000 or more (massive): a
+//!   round room under a dome, larger for each of those, with spotlights on
+//!   the heap and statues of the authors round it. Its doorways and
+//!   bookcases stand round the wall, and the rooms behind the doorways
+//!   lead straight out from it, so they (and all beyond them) are turned
+//!   by angles other than quarter turns. See [`round_room`].
 
 use std::collections::HashSet;
 use std::f32::consts::FRAC_PI_2;
@@ -37,6 +48,7 @@ use bevy::prelude::*;
 
 use crate::fsread::{self, EntryKind, FsEntry};
 use crate::gitlog;
+use crate::pile::Heap;
 
 pub const WALL_T: f32 = 0.3;
 pub const ROOM_H: f32 = 4.2;
@@ -124,12 +136,47 @@ const PLINTH_CLEARANCE: Vec2 = Vec2::new(0.8, 0.7);
 /// z of the plinth, which stands on the room's centre line: level with the
 /// first side doorways if the room has any, else halfway down the room.
 fn plinth_z(depth: f32, doors: &DoorPlan) -> f32 {
-    if doors.east_z.is_empty() && doors.west_z.is_empty() {
+    if doors.pile.is_some() {
+        // In front of the pile of commits.
+        -PILE_PLINTH_Z
+    } else if doors.east_z.is_empty() && doors.west_z.is_empty() {
         -depth / 2.0
     } else {
         side_z(0)
     }
 }
+
+/// In a small repository's room, which is not round: how far in from the
+/// entrance the plinth stands (if there is one), the free floor between it
+/// and the pile of commits, and the free floor beyond the pile.
+const PILE_PLINTH_Z: f32 = 3.4;
+const PILE_GAP: f32 = 1.5;
+const PILE_BEYOND: f32 = 2.6;
+/// Width of a small repository's room, at least.
+const PILE_ROOM_W: f32 = 10.0;
+/// Free floor kept between the pile and freestanding bookcases.
+const PILE_CLEARANCE: f32 = 0.9;
+
+/// Round rooms (those of all but small repositories). Their radius is at
+/// least this, by the size of the repository, and leaves this much floor
+/// around the pile of commits; the wall is made of facets about `FACET_W`
+/// long, each wide enough for a bookcase, and ones `DOOR_FACET` long for the
+/// doorways.
+const ROUND_MIN_R: [f32; 3] = [8.0, 11.0, 14.0];
+const ROUND_AROUND_PILE: f32 = 5.8;
+/// Least height of the top of a round room's dome above the top of the
+/// pile.
+const PILE_HEADROOM: f32 = 2.5;
+const FACET_W: f32 = 1.35;
+const DOOR_FACET: f32 = DOOR_W + 0.9;
+/// Half the width kept free for the room behind each doorway of a round
+/// room, where it starts.
+const ROUND_SLOT_HALF: f32 = MAX_ROOM_W / 2.0 + WALL_T + 0.1;
+/// From the edge of the pile to the ring of statues round it.
+const STATUE_RING: f32 = 1.7;
+/// Floor each statue needs along the ring, and the most there are.
+const STATUE_PITCH: f32 = 1.7;
+const MAX_STATUES: usize = 12;
 
 /// A folder becomes a bookcase (instead of a room) if it has at most this
 /// many files, counting files in its subfolders, provided those subfolders
@@ -138,64 +185,119 @@ const SHELF_DIR_MAX_FILES: usize = 300;
 const MAX_BOOKS: usize = 1800;
 const MAX_CHILD_ROOMS: usize = 150;
 
-/// A rigid placement restricted to quarter-turn rotations about +Y, so world
-/// space boxes stay axis-aligned and composition is exact.
+/// A rigid placement: a position and a rotation about +Y, kept as its cosine
+/// and sine. Rooms off straight walls are a quarter turn from their parent,
+/// for which composition is exact and boxes stay axis-aligned; only the
+/// rooms off a round room's wall (and whatever lies beyond them) are turned
+/// by other angles.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Place {
     pub pos: Vec3,
-    pub quarter: i32,
+    cos: f32,
+    sin: f32,
 }
 
 impl Place {
     pub const IDENTITY: Place = Place {
         pos: Vec3::ZERO,
-        quarter: 0,
+        cos: 1.0,
+        sin: 0.0,
     };
 
-    /// Same convention as `Quat::from_rotation_y(quarter * 90°)`.
-    pub fn rotate(quarter: i32, v: Vec3) -> Vec3 {
-        match quarter.rem_euclid(4) {
-            0 => v,
-            1 => Vec3::new(v.z, v.y, -v.x),
-            2 => Vec3::new(-v.x, v.y, -v.z),
-            _ => Vec3::new(-v.z, v.y, v.x),
-        }
+    /// At `pos`, turned by `quarter` quarter turns: the same convention as
+    /// `Quat::from_rotation_y(quarter * 90°)`.
+    pub const fn new(pos: Vec3, quarter: i32) -> Place {
+        let (cos, sin) = match quarter.rem_euclid(4) {
+            0 => (1.0, 0.0),
+            1 => (0.0, 1.0),
+            2 => (-1.0, 0.0),
+            _ => (0.0, -1.0),
+        };
+        Place { pos, cos, sin }
+    }
+
+    /// At `pos`, turned by `yaw` radians, as `Quat::from_rotation_y(yaw)`.
+    pub fn turned(pos: Vec3, yaw: f32) -> Place {
+        let (sin, cos) = yaw.sin_cos();
+        Place { pos, cos, sin }
+    }
+
+    /// Turns a direction (or a size) from this frame into its parent's.
+    pub fn rotate(&self, v: Vec3) -> Vec3 {
+        Vec3::new(v.x * self.cos + v.z * self.sin, v.y, v.z * self.cos - v.x * self.sin)
+    }
+
+    /// The other way: from the parent's frame into this one.
+    pub fn unrotate(&self, v: Vec3) -> Vec3 {
+        Vec3::new(v.x * self.cos - v.z * self.sin, v.y, v.z * self.cos + v.x * self.sin)
     }
 
     pub fn apply(&self, v: Vec3) -> Vec3 {
-        self.pos + Self::rotate(self.quarter, v)
+        self.pos + self.rotate(v)
+    }
+
+    /// Where a point of the parent's frame is in this one.
+    pub fn to_local(&self, v: Vec3) -> Vec3 {
+        self.unrotate(v - self.pos)
     }
 
     pub fn compose(&self, child: Place) -> Place {
+        let mut cos = self.cos * child.cos - self.sin * child.sin;
+        let mut sin = self.sin * child.cos + self.cos * child.sin;
+        // Quarter turns stay exact; other angles are kept from drifting.
+        let len = cos.hypot(sin);
+        if (len - 1.0).abs() > 1e-6 {
+            cos /= len;
+            sin /= len;
+        }
         Place {
             pos: self.apply(child.pos),
-            quarter: (self.quarter + child.quarter).rem_euclid(4),
+            cos,
+            sin,
         }
     }
 
     pub fn inverse(&self) -> Place {
         Place {
-            pos: -Self::rotate(-self.quarter, self.pos),
-            quarter: (-self.quarter).rem_euclid(4),
+            pos: -self.unrotate(self.pos),
+            cos: self.cos,
+            sin: -self.sin,
         }
     }
 
     pub fn yaw(&self) -> f32 {
-        self.quarter as f32 * FRAC_PI_2
+        self.sin.atan2(self.cos)
+    }
+
+    /// Whether this is a whole number of quarter turns.
+    pub fn is_square(&self) -> bool {
+        self.cos == 0.0 || self.sin == 0.0
+    }
+
+    pub fn rotation(&self) -> Quat {
+        Quat::from_rotation_y(self.yaw())
     }
 
     pub fn transform(&self) -> Transform {
-        Transform::from_translation(self.pos).with_rotation(Quat::from_rotation_y(self.yaw()))
+        Transform::from_translation(self.pos).with_rotation(self.rotation())
     }
 
-    /// Maps a local axis-aligned box (min, max) into world space.
+    /// The box (min, max) of this frame.
+    pub fn boxed(&self, min: Vec3, max: Vec3) -> Obb {
+        Obb { frame: *self, min, max }
+    }
+
+    /// A box of this frame (min, max) as one of the parent's, if this is a
+    /// quarter turn; else the box around it.
     pub fn aabb(&self, min: Vec3, max: Vec3) -> Aabb {
-        let a = self.apply(min);
-        let b = self.apply(max);
-        Aabb {
-            min: a.min(b),
-            max: a.max(b),
-        }
+        let (c, h) = ((min + max) / 2.0, (max - min) / 2.0);
+        let c = self.apply(c);
+        let h = Vec3::new(
+            h.x * self.cos.abs() + h.z * self.sin.abs(),
+            h.y,
+            h.z * self.cos.abs() + h.x * self.sin.abs(),
+        );
+        Aabb { min: c - h, max: c + h }
     }
 }
 
@@ -212,16 +314,29 @@ impl Aabb {
     pub fn center(&self) -> Vec3 {
         (self.min + self.max) / 2.0
     }
-    pub fn half(&self) -> Vec3 {
-        (self.max - self.min) / 2.0
+}
+
+/// A box that needn't be square to the world: (`min`, `max`) in `frame`.
+#[derive(Clone, Copy, Debug)]
+pub struct Obb {
+    pub frame: Place,
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
+impl Obb {
+    pub fn center(&self) -> Vec3 {
+        self.frame.apply((self.min + self.max) / 2.0)
     }
-    pub fn contains_xz(&self, p: Vec3) -> bool {
-        p.x >= self.min.x && p.x <= self.max.x && p.z >= self.min.z && p.z <= self.max.z
+    pub fn size(&self) -> Vec3 {
+        self.max - self.min
     }
+    /// Distance on the ground from `p` to the box.
     pub fn distance_xz(&self, p: Vec3) -> f32 {
+        let p = self.frame.to_local(p);
         let dx = (self.min.x - p.x).max(p.x - self.max.x).max(0.0);
         let dz = (self.min.z - p.z).max(p.z - self.max.z).max(0.0);
-        (dx * dx + dz * dz).sqrt()
+        dx.hypot(dz)
     }
 }
 
@@ -230,6 +345,8 @@ pub enum Wall {
     North,
     East,
     West,
+    /// Somewhere round a round room's wall.
+    Round,
 }
 
 pub struct Door {
@@ -253,6 +370,14 @@ pub struct Door {
     pub open: Option<(f32, f32)>,
 }
 
+impl Door {
+    /// A frame with its origin at the doorway's `point`, +x along the wall
+    /// and +z back into the room.
+    pub fn frame(&self) -> Place {
+        Place { pos: self.point, cos: -self.outward.z, sin: -self.outward.x }
+    }
+}
+
 /// One flight of stairs in a multi-floor room's stairwell, rising along z
 /// from `from_floor` to the floor above.
 pub struct Stair {
@@ -271,7 +396,16 @@ impl Stair {
     }
 }
 
-/// A walkable surface: an xz rectangle, flat or sloping (stairs).
+/// The direction (on the floor) at `bearing`: an angle from north (-z)
+/// that grows towards east (+x), by which things round a round room are
+/// placed. The entrance is due south, at a bearing of π.
+pub fn bearing_dir(bearing: f32) -> Vec3 {
+    let (sin, cos) = bearing.sin_cos();
+    Vec3::new(sin, 0.0, -cos)
+}
+
+/// A walkable surface: an xz rectangle, flat or sloping (stairs), or part
+/// of a ring.
 #[derive(Clone, Copy, Debug)]
 pub struct Surface {
     pub min: Vec2,
@@ -280,6 +414,22 @@ pub struct Surface {
     pub origin: Vec3,
     /// Rise per metre along x and z.
     pub grad: Vec2,
+    /// Set if it is part of a ring instead of the rectangle.
+    pub sector: Option<Sector>,
+}
+
+/// Part of a ring about `centre` (x, z): between two radii and from one
+/// bearing to another (the second the greater, by a whole turn for all of
+/// the ring), rising evenly by `rise` on the way (a curved flight of
+/// stairs).
+#[derive(Clone, Copy, Debug)]
+pub struct Sector {
+    pub centre: Vec2,
+    pub r0: f32,
+    pub r1: f32,
+    pub from: f32,
+    pub to: f32,
+    pub rise: f32,
 }
 
 impl Surface {
@@ -289,25 +439,40 @@ impl Surface {
             max,
             origin: Vec3::new(min.x, y, min.y),
             grad: Vec2::ZERO,
+            sector: None,
+        }
+    }
+
+    /// Part of a ring at height `y` where it starts.
+    fn sector(sector: Sector, y: f32) -> Self {
+        let reach = Vec2::splat(sector.r1);
+        Surface {
+            min: sector.centre - reach,
+            max: sector.centre + reach,
+            origin: Vec3::new(sector.centre.x, y, sector.centre.y),
+            grad: Vec2::ZERO,
+            sector: Some(sector),
         }
     }
 
     /// Height of the surface at `p` (xz), if `p` is over it.
     pub fn height_at(&self, p: Vec2) -> Option<f32> {
         let eps = 1e-4;
-        (p.cmpge(self.min - eps).all() && p.cmple(self.max + eps).all())
-            .then(|| self.origin.y + self.grad.dot(p - self.origin.xz()))
-    }
-
-    pub fn placed(&self, place: Place) -> Surface {
-        let a = place.apply(Vec3::new(self.min.x, 0.0, self.min.y));
-        let b = place.apply(Vec3::new(self.max.x, 0.0, self.max.y));
-        Surface {
-            min: a.min(b).xz(),
-            max: a.max(b).xz(),
-            origin: place.apply(self.origin),
-            grad: Place::rotate(place.quarter, Vec3::new(self.grad.x, 0.0, self.grad.y)).xz(),
+        let Some(s) = self.sector else {
+            return (p.cmpge(self.min - eps).all() && p.cmple(self.max + eps).all())
+                .then(|| self.origin.y + self.grad.dot(p - self.origin.xz()));
+        };
+        let d = p - s.centre;
+        let r = d.length();
+        if r < s.r0 - eps || r > s.r1 + eps {
+            return None;
         }
+        let span = s.to - s.from;
+        let mut turn = (d.x.atan2(-d.y) - s.from).rem_euclid(std::f32::consts::TAU);
+        if turn > std::f32::consts::TAU - eps {
+            turn = 0.0;
+        }
+        (turn <= span + eps).then(|| self.origin.y + s.rise * (turn / span).min(1.0))
     }
 }
 
@@ -360,9 +525,97 @@ pub struct Unit {
 
 pub struct Book {
     pub entry: FsEntry,
-    /// Local centre and full size.
-    pub center: Vec3,
+    /// Its centre in the room, turned as its bookcase is.
+    pub place: Place,
+    /// Full size, in its own frame.
     pub size: Vec3,
+}
+
+/// A round room: its wall is a ring of flat stretches (facets) whose
+/// corners lie on a circle, under a dome.
+pub struct Round {
+    /// Centre of the circle, on the floor (local).
+    pub centre: Vec3,
+    pub radius: f32,
+    /// In order round the wall, by bearing (see [`bearing_dir`]), starting
+    /// just past the entrance.
+    pub facets: Vec<Facet>,
+    /// How far the dome rises above the top of the wall.
+    pub dome: f32,
+    /// Bearings of the low and the high end of the stairwell, which curves
+    /// along the wall, if the room has several floors.
+    pub stairs: Option<(f32, f32)>,
+}
+
+/// A flat stretch of a round room's wall, between two bearings.
+#[derive(Clone, Copy, Debug)]
+pub struct Facet {
+    pub from: f32,
+    pub to: f32,
+    /// Whether doorways go here (on the floors that have one in this
+    /// place), or the entrance.
+    pub door: bool,
+}
+
+impl Facet {
+    pub fn bearing(&self) -> f32 {
+        (self.from + self.to) / 2.0
+    }
+}
+
+impl Round {
+    /// The point on the circle at `bearing`, on the floor.
+    pub fn corner(&self, bearing: f32) -> Vec3 {
+        self.centre + bearing_dir(bearing) * self.radius
+    }
+
+    /// A frame at `bearing`, `r` from the centre: +x runs on round the
+    /// room (towards greater bearings), +z points at the centre.
+    pub fn frame(&self, bearing: f32, r: f32) -> Place {
+        Place::turned(self.centre + bearing_dir(bearing) * r, -bearing)
+    }
+
+    /// Half the length of a facet, and how far its middle is from the
+    /// centre.
+    pub fn chord(&self, f: &Facet) -> (f32, f32) {
+        let (sin, cos) = ((f.to - f.from) / 2.0).sin_cos();
+        (self.radius * sin, self.radius * cos)
+    }
+
+    /// The frame of a facet: its origin in the middle of it, on the floor
+    /// and the inner face of the wall, +x along it, +z into the room.
+    pub fn facet_frame(&self, f: &Facet) -> Place {
+        self.frame(f.bearing(), self.chord(f).1)
+    }
+
+    /// Inner edge of the galleries of the upper floors.
+    pub fn atrium(&self) -> f32 {
+        self.radius - GALLERY_W
+    }
+}
+
+/// The heap of cubes in the middle of a git repository's room, one for
+/// each commit (the cubes themselves are in [`RoomLayout::faces`] and
+/// [`RoomLayout::marks`]).
+pub struct Pile {
+    /// The middle of it, on the floor (local).
+    pub centre: Vec3,
+    /// How far it reaches from there, and how high.
+    pub radius: f32,
+    pub height: f32,
+    /// Boxes (local) that keep the player out of it.
+    pub solids: Vec<(Vec3, Vec3)>,
+    /// Spotlights on it.
+    pub spots: usize,
+}
+
+/// A statue of one of a repository's authors.
+pub struct Statue {
+    /// Where it stands (local), facing along its own +z.
+    pub place: Place,
+    pub name: String,
+    /// Height of its plinth: the more commits, the higher.
+    pub plinth: f32,
 }
 
 /// A room's `README.md`, lying open on a plinth instead of standing on a
@@ -385,6 +638,17 @@ pub struct Prism {
     pub corners: [Vec2; 4],
     /// How high it stands.
     pub top: f32,
+    pub color: Color,
+}
+
+/// A flat, coloured, four-cornered face that is only looked at: a side of
+/// a cube in the pile of commits that isn't up against another cube. An
+/// alpha of [`GLINT_ALPHA`] makes it glint, as in [`RoomLayout::paint`].
+pub struct Face {
+    /// Its corners (local), in order round it.
+    pub corners: [Vec3; 4],
+    /// Which way it faces.
+    pub normal: Vec3,
     pub color: Color,
 }
 
@@ -470,30 +734,78 @@ pub struct RoomLayout {
     pub paint: Vec<(Transform, Color)>,
     /// The same, for pieces that aren't boxes.
     pub prisms: Vec<Prism>,
+    pub faces: Vec<Face>,
     pub marks: Vec<Mark>,
     pub captions: Vec<Caption>,
+    /// Set if the room is round; `width` and `depth` are then both its
+    /// diameter.
+    pub round: Option<Round>,
+    pub pile: Option<Pile>,
+    pub statues: Vec<Statue>,
 }
 
 impl RoomLayout {
+    /// An empty room at `path`, to be filled in.
+    pub fn blank(path: &Path) -> RoomLayout {
+        RoomLayout {
+            path: path.to_path_buf(),
+            width: MIN_ROOM_W,
+            depth: 8.0,
+            has_entrance: true,
+            floors: 1,
+            doors: Vec::new(),
+            hearth_z: None,
+            units: Vec::new(),
+            books: Vec::new(),
+            readme: None,
+            shelf_dirs: 0,
+            books_not_shown: 0,
+            rooms_not_shown: 0,
+            avg_age_days: None,
+            error: None,
+            pending: false,
+            arched: false,
+            entrance: None,
+            lamps: None,
+            paint: Vec::new(),
+            prisms: Vec::new(),
+            faces: Vec::new(),
+            marks: Vec::new(),
+            captions: Vec::new(),
+            round: None,
+            pile: None,
+            statues: Vec::new(),
+        }
+    }
+
+    /// Height of the highest point of the ceiling when built with `floors`
+    /// floors.
+    pub fn ceiling(&self, floors: usize) -> f32 {
+        room_height(floors) + self.round.as_ref().map_or(0.0, |r| r.dome)
+    }
+
+    /// Whether `p` (local) is in the entrance corridor.
+    pub fn in_corridor(&self, p: Vec3) -> bool {
+        self.has_corridor() && p.x.abs() <= DOOR_W / 2.0 && (0.0..=CORRIDOR_LEN).contains(&p.z)
+    }
+
+    /// Whether `p` (local, at the feet) is in the room or its entrance
+    /// corridor, when built with `floors` floors.
+    pub fn contains(&self, p: Vec3, floors: usize) -> bool {
+        let below = |top: f32| p.y >= -0.3 && p.y < top;
+        if self.in_corridor(p) && below(DOOR_H) {
+            return true;
+        }
+        let inside = match &self.round {
+            Some(r) => (p - r.centre).xz().length() <= r.radius,
+            None => p.x.abs() <= self.width / 2.0 && (-self.depth..=0.0).contains(&p.z),
+        };
+        inside && below(self.ceiling(floors))
+    }
+
     /// Whether a corridor leads from the entrance back to the parent room.
     pub fn has_corridor(&self) -> bool {
         self.has_entrance && self.entrance.is_none()
-    }
-
-    /// Interior plus the entrance corridor (of no size if there is none), in
-    /// local space, when built with `floors` floors.
-    pub fn walkable_local(&self, floors: usize) -> [(Vec3, Vec3); 2] {
-        let corridor = if self.has_corridor() { CORRIDOR_LEN } else { 0.0 };
-        [
-            (
-                Vec3::new(-self.width / 2.0, 0.0, -self.depth),
-                Vec3::new(self.width / 2.0, room_height(floors), 0.0),
-            ),
-            (
-                Vec3::new(-DOOR_W / 2.0, 0.0, 0.0),
-                Vec3::new(DOOR_W / 2.0, DOOR_H, corridor),
-            ),
-        ]
     }
 
     pub fn door_to(&self, child: &Path) -> Option<&Door> {
@@ -552,14 +864,36 @@ impl RoomLayout {
     pub fn surfaces_local(&self, floors: usize) -> Vec<Surface> {
         let hw = self.width / 2.0;
         let d = self.depth;
-        let mut out = vec![Surface::flat(Vec2::new(-hw, -d), Vec2::new(hw, 0.0), 0.0)];
-        if self.has_corridor() {
-            out.push(Surface::flat(
-                Vec2::new(-DOOR_W / 2.0, 0.0),
-                Vec2::new(DOOR_W / 2.0, CORRIDOR_LEN),
-                0.0,
-            ));
+        let corridor = self.has_corridor().then(|| {
+            Surface::flat(Vec2::new(-DOOR_W / 2.0, 0.0), Vec2::new(DOOR_W / 2.0, CORRIDOR_LEN), 0.0)
+        });
+        if let Some(round) = &self.round {
+            // The floor, the galleries (which narrow to pass beside the
+            // stairs) and the flights of stairs, one above the other.
+            use std::f32::consts::TAU;
+            let centre = round.centre.xz();
+            let (wall, edge) = (round.radius + 0.05, round.atrium());
+            let part = |r0: f32, r1: f32, from: f32, to: f32, y: f32, rise: f32| {
+                Surface::sector(Sector { centre, r0, r1, from, to, rise }, y)
+            };
+            let mut out = vec![part(0.0, wall, 0.0, TAU, 0.0, 0.0)];
+            out.extend(corridor);
+            let floors = floors.min(self.floors);
+            let Some((low, high)) = round.stairs else {
+                return out;
+            };
+            for k in 1..floors {
+                let y = k as f32 * FLOOR_H;
+                out.push(part(edge, wall, high, low + TAU, y, 0.0));
+                out.push(part(edge, round.radius - STAIR_W, low, high, y, 0.0));
+            }
+            for k in 0..floors.saturating_sub(1) {
+                out.push(part(round.radius - STAIR_W, wall, low, high, k as f32 * FLOOR_H, FLOOR_H));
+            }
+            return out;
         }
+        let mut out = vec![Surface::flat(Vec2::new(-hw, -d), Vec2::new(hw, 0.0), 0.0)];
+        out.extend(corridor);
         if let Some(hz) = self.hearth_z {
             // The hearthstone is a step to stand on.
             let half = HEARTH_W / 2.0 - HEARTH_STONE_INSET;
@@ -581,6 +915,7 @@ impl RoomLayout {
                 max: Vec2::new(s.x1, STAIR_CENTER_Z + STAIR_HALF),
                 origin: Vec3::new(s.x0, s.from_floor as f32 * FLOOR_H, s.low_z),
                 grad: Vec2::new(0.0, -s.low_end() * FLOOR_H / (2.0 * STAIR_HALF)),
+                sector: None,
             });
         }
         out
@@ -706,6 +1041,9 @@ struct DoorPlan {
     hearth: bool,
     /// Whether the room gets a plinth for its `README.md`.
     plinth: bool,
+    /// A pile of commits on the room's centre line: z of its middle, and
+    /// its radius.
+    pile: Option<(f32, f32)>,
 }
 
 /// Rooms that get a fireplace: home directories.
@@ -777,16 +1115,16 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
     // The end walls run the full width; the side walls stop short of the
     // corners so the units never overlap there.
     for x in cases_along(-hw, hw, &entrance_cut) {
-        wall.push(Place { pos: Vec3::new(x, 0.0, -wd / 2.0), quarter: 2 });
+        wall.push(Place::new(Vec3::new(x, 0.0, -wd / 2.0), 2));
     }
     for z in cases_along(-depth + wd, -wd, &east_cuts) {
-        wall.push(Place { pos: Vec3::new(hw - wd / 2.0, 0.0, z), quarter: 3 });
+        wall.push(Place::new(Vec3::new(hw - wd / 2.0, 0.0, z), 3));
     }
     for z in cases_along(-depth + wd, -wd, &west_cuts) {
-        wall.push(Place { pos: Vec3::new(-hw + wd / 2.0, 0.0, z), quarter: 1 });
+        wall.push(Place::new(Vec3::new(-hw + wd / 2.0, 0.0, z), 1));
     }
     for x in cases_along(-hw, hw, &north_cut) {
-        wall.push(Place { pos: Vec3::new(x, 0.0, -depth + wd / 2.0), quarter: 0 });
+        wall.push(Place::new(Vec3::new(x, 0.0, -depth + wd / 2.0), 0));
     }
     let has_child_rooms = doors.north || !doors.east_z.is_empty() || !doors.west_z.is_empty();
     if has_child_rooms {
@@ -827,6 +1165,14 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
                     continue;
                 }
             }
+            if let Some((z, r)) = doors.pile {
+                // Leave space around the pile, and nothing between it and
+                // the entrance either.
+                let reach = r + PILE_CLEARANCE;
+                if pos.x.abs() < reach + UNIT_W / 2.0 && pos.z > z - reach - half_d {
+                    continue;
+                }
+            }
             if doors.stairs {
                 // Leave an aisle along the stairwell.
                 let (z0, z1) = stairwell_z();
@@ -837,7 +1183,7 @@ fn bookcase_slots(width: f32, depth: f32, rows: usize, doors: &DoorPlan) -> Vec<
                     continue;
                 }
             }
-            slots.push((UnitKind::Freestanding, Place { pos, quarter: 0 }));
+            slots.push((UnitKind::Freestanding, Place::new(pos, 0)));
         }
     }
     slots
@@ -862,8 +1208,8 @@ fn fill_slots(
         for (entry, c, size) in fill.books {
             books.push(Book {
                 entry,
-                center: place.apply(c),
-                size: Place::rotate(place.quarter, size).abs(),
+                place: Place { pos: place.apply(c), ..place },
+                size,
             });
         }
         units.push(Unit {
@@ -948,6 +1294,16 @@ pub fn compute(
         return gitlog::layout(path);
     }
     let has_entrance = path.parent().is_some();
+    // A repository's room depends on its history: until git has read that,
+    // there is no telling what the room is like.
+    let log = gitlog::door(path);
+    let stats = match log.as_ref().map(|_| gitlog::stats(path)) {
+        Some(gitlog::Known::Pending) => {
+            return RoomLayout { has_entrance, pending: true, ..RoomLayout::blank(path) };
+        }
+        Some(gitlog::Known::Ready(stats)) => Some(stats),
+        Some(gitlog::Known::Failed) | None => None,
+    };
 
     let (entries, error) = match fsread::list_dir(path, show_hidden, always_show) {
         Ok(e) => (e, None),
@@ -989,7 +1345,7 @@ pub fn compute(
         rooms.sort_by_key(|r| r.name.to_lowercase());
     }
     // A repository's history comes first, where `.git` itself would be.
-    if let Some(log) = gitlog::door(path) {
+    if let Some(log) = log {
         rooms.insert(0, log);
     }
 
@@ -1026,6 +1382,26 @@ pub fn compute(
         groups.push((label, group));
     }
 
+    // What is common to rooms of every shape.
+    let common = RoomLayout {
+        has_entrance,
+        shelf_dirs: shelves.len(),
+        books_not_shown: not_shown,
+        rooms_not_shown,
+        avg_age_days,
+        error,
+        ..RoomLayout::blank(path)
+    };
+    // The commits, in a heap. All but small repositories get a round room
+    // for it.
+    let heap = stats.as_ref().map(|s| Heap::new(s.commits.len(), &path.to_string_lossy()));
+    if let (Some(stats), Some(heap)) = (&stats, &heap) {
+        let size = gitlog::RepoSize::of(stats.count);
+        if size != gitlog::RepoSize::Small {
+            return round_room(common, rooms, &groups, readme, stats, heap, size);
+        }
+    }
+
     // Many subfolders: stack the doorways into floors (east and west walls
     // only, so every floor has the same gallery layout). Otherwise one floor, with the
     // first subfolder straight ahead on the north wall.
@@ -1055,10 +1431,14 @@ pub fn compute(
         stairs: floors > 1,
         hearth: has_hearth(path),
         plinth: readme.is_some(),
+        pile: heap
+            .as_ref()
+            .map(|h| (-(PILE_PLINTH_Z + PLINTH_HALF.y + PILE_GAP + h.radius), h.radius)),
     };
     let side_slots = ground.len().div_ceil(2);
-    let min_depth =
-        (side_slots as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN).max(8.0);
+    let min_depth = (side_slots as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN)
+        .max(8.0)
+        .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z));
 
     // Use the wall bookcases first and add freestanding rows (making the room
     // deeper, and wider if it needs many rows) only when they run out.
@@ -1076,7 +1456,11 @@ pub fn compute(
             .unwrap()
     };
     // Multi-floor rooms are always wide, so the stairs are not too steep.
-    let first_w = if floors > 1 { MAX_ROOM_W } else { MIN_ROOM_W };
+    let first_w = match plan.pile {
+        _ if floors > 1 => MAX_ROOM_W,
+        Some(_) => PILE_ROOM_W,
+        None => MIN_ROOM_W,
+    };
     let (mut width, mut arranged) = (first_w, arrange(first_w));
     if arranged.0 > 2 && width < MAX_ROOM_W {
         width = MAX_ROOM_W;
@@ -1095,10 +1479,7 @@ pub fn compute(
             wall: Wall::North,
             point,
             outward: Vec3::NEG_Z,
-            child_place: Place {
-                pos: point + Vec3::NEG_Z * CORRIDOR_LEN,
-                quarter: 0,
-            },
+            child_place: Place::new(point + Vec3::NEG_Z * CORRIDOR_LEN, 0),
             floor: 0,
         });
     }
@@ -1118,19 +1499,14 @@ pub fn compute(
             wall,
             point,
             outward,
-            child_place: Place {
-                pos: point + outward * CORRIDOR_LEN,
-                quarter,
-            },
+            child_place: Place::new(point + outward * CORRIDOR_LEN, quarter),
             floor,
         });
     }
 
-    RoomLayout {
-        path: path.to_path_buf(),
+    let mut l = RoomLayout {
         width,
         depth,
-        has_entrance,
         floors,
         doors,
         hearth_z: hearth_z(depth, &plan),
@@ -1140,20 +1516,213 @@ pub fn compute(
             entry,
             pos: Vec3::new(0.0, 0.0, plinth_z(depth, &plan)),
         }),
-        shelf_dirs: shelves.len(),
-        books_not_shown: not_shown,
-        rooms_not_shown,
-        avg_age_days,
-        error,
-        pending: false,
-        arched: false,
-        entrance: None,
-        lamps: None,
-        paint: Vec::new(),
-        prisms: Vec::new(),
-        marks: Vec::new(),
-        captions: Vec::new(),
+        ..common
+    };
+    if let (Some(stats), Some(heap), Some((z, _))) = (&stats, &heap, plan.pile) {
+        heap.place(&mut l, stats, Vec3::new(0.0, 0.0, z), 0);
     }
+    l
+}
+
+/// Lays out the round room of a repository that isn't small: the heap of
+/// its commits in the middle under spotlights, statues of its authors in a
+/// ring round that, and doorways and bookcases round the wall.
+///
+/// The doorways take up the far half of the wall, so the rooms behind them
+/// stay clear of this room's parent, evenly spread about the point opposite
+/// the entrance; the room is large enough for those rooms not to run into
+/// each other. With more than [`DOORS_PER_FLOOR`] of them there are several
+/// floors, as in other rooms: each has its doorways in the same places, the
+/// galleries are a ring along the wall, and the stairs curve along it on
+/// the entrance's left.
+fn round_room(
+    common: RoomLayout,
+    rooms: Vec<FsEntry>,
+    groups: &[(Option<String>, Vec<FsEntry>)],
+    readme: Option<FsEntry>,
+    stats: &gitlog::Stats,
+    heap: &Heap,
+    size: gitlog::RepoSize,
+) -> RoomLayout {
+    use std::f32::consts::{FRAC_PI_4, PI};
+    let floors = if rooms.len() > DOORS_PER_FLOOR {
+        rooms.len().div_ceil(DOORS_PER_FLOOR)
+    } else {
+        1
+    };
+    let per_floor = if floors > 1 { DOORS_PER_FLOOR } else { rooms.len() };
+    // An odd number of doorways has one in the middle, opposite the
+    // entrance; the rest are on either side by turns, starting on the east.
+    let centred = per_floor % 2 == 1;
+    let reach = if centred { (per_floor / 2) as f32 } else { per_floor as f32 / 2.0 - 0.5 };
+    let spacing = if reach > 0.0 { (FRAC_PI_2 / reach).min(FRAC_PI_4) } else { FRAC_PI_4 };
+    let slot_bearing = |i: usize| {
+        let (steps, east) = if centred {
+            (i.div_ceil(2) as f32, i % 2 == 1)
+        } else {
+            ((i / 2) as f32 + 0.5, i % 2 == 0)
+        };
+        if east { steps * spacing } else { -steps * spacing }
+    };
+    let mut bearings: Vec<f32> = (0..per_floor).map(slot_bearing).collect();
+    bearings.sort_by(f32::total_cmp);
+
+    let for_size = match size {
+        gitlog::RepoSize::Small | gitlog::RepoSize::Medium => ROUND_MIN_R[0],
+        gitlog::RepoSize::Large => ROUND_MIN_R[1],
+        gitlog::RepoSize::Massive => ROUND_MIN_R[2],
+    };
+    let for_doors = if per_floor > 1 {
+        ROUND_SLOT_HALF / (spacing / 2.0).tan() - CORRIDOR_LEN + 0.1
+    } else {
+        0.0
+    };
+    // The dome rises no further than the room is wide, and has to clear
+    // the pile.
+    let for_dome = heap.height + PILE_HEADROOM - room_height(floors);
+    let mut radius = for_size.max(heap.radius + ROUND_AROUND_PILE).max(for_doors).max(for_dome);
+
+    // The wall at a given radius, and the bookcases along it; the room
+    // grows until those hold all its books.
+    let wall_depth = UnitKind::Wall.depth();
+    let build = |radius: f32| {
+        let mut round = Round {
+            centre: Vec3::ZERO,
+            radius,
+            facets: Vec::new(),
+            dome: (0.4 * radius).max(for_dome).min(radius),
+            stairs: (floors > 1).then(|| {
+                let half = STAIR_HALF / (radius - STAIR_W / 2.0);
+                (-3.0 * FRAC_PI_4 - half, -3.0 * FRAC_PI_4 + half)
+            }),
+        };
+        let door_half = (DOOR_FACET / 2.0 / radius).asin();
+        let facet = 2.0 * (FACET_W / 2.0 / radius).asin();
+        let mut from = -PI + door_half;
+        for door in bearings.iter().copied().chain([PI]) {
+            let to = door - door_half;
+            // As many facets as fit between two doorways, all alike.
+            let count = (((to - from) / facet) as usize).max(1);
+            if to - from > 1e-3 {
+                let step = (to - from) / count as f32;
+                round.facets.extend((0..count).map(|i| Facet {
+                    from: from + step * i as f32,
+                    to: from + step * (i + 1) as f32,
+                    door: false,
+                }));
+            }
+            round.facets.push(Facet { from: to, to: door + door_half, door: true });
+            from = door + door_half;
+        }
+        // The entrance is in the middle of the last facet.
+        round.centre.z = -round.chord(round.facets.last().unwrap()).1;
+
+        let clear = STAIR_CLEARANCE / radius;
+        let stairs = round.stairs.map(|(low, high)| (low - clear, high + clear));
+        let mut slots: Vec<(f32, Place)> = round
+            .facets
+            .iter()
+            .filter(|f| !f.door && round.chord(f).0 * 2.0 >= FACET_W - 1e-3)
+            .filter(|f| !stairs.is_some_and(|(low, high)| f.to > low && f.from < high))
+            .map(|f| (f.bearing(), round.facet_frame(f).compose(Place::new(Vec3::Z * (wall_depth / 2.0), 0))))
+            .collect();
+        // Fill the wall starting near the entrance and working round.
+        slots.sort_by(|a, b| b.0.abs().total_cmp(&a.0.abs()).then(b.0.total_cmp(&a.0)));
+        let slots: Vec<_> = slots.into_iter().map(|(_, place)| (UnitKind::Wall, place)).collect();
+        (round, slots)
+    };
+    let (round, units, books) = loop {
+        let (round, slots) = build(radius);
+        if let Some((units, books)) = fill_slots(groups, &slots) {
+            break (round, units, books);
+        }
+        radius += 1.5;
+    };
+    let centre = round.centre;
+
+    // All the doorway facets are alike: as far from the centre.
+    let door_r = (radius * radius - DOOR_FACET * DOOR_FACET / 4.0).sqrt();
+    let doors = rooms
+        .into_iter()
+        .enumerate()
+        .map(|(i, entry)| {
+            let (floor, slot) = if floors > 1 { (i / DOORS_PER_FLOOR, i % DOORS_PER_FLOOR) } else { (0, i) };
+            let bearing = slot_bearing(slot);
+            let outward = bearing_dir(bearing);
+            let point = centre + outward * door_r + Vec3::Y * (floor as f32 * FLOOR_H);
+            Door {
+                arched: gitlog::is_log_room(&entry.path),
+                open: None,
+                entry,
+                wall: Wall::Round,
+                point,
+                outward,
+                child_place: Place::turned(point + outward * CORRIDOR_LEN, -bearing),
+                floor,
+            }
+        })
+        .collect();
+
+    let ring = heap.radius + STATUE_RING;
+    let mut l = RoomLayout {
+        width: 2.0 * radius,
+        depth: 2.0 * radius,
+        floors,
+        doors,
+        units,
+        books,
+        // In the ring of statues, on the side of the entrance.
+        readme: readme.map(|entry| Readme { entry, pos: centre + Vec3::Z * ring }),
+        round: Some(round),
+        ..common
+    };
+    let spots = match size {
+        gitlog::RepoSize::Massive => 8,
+        gitlog::RepoSize::Large => 6,
+        _ => 4,
+    };
+    heap.place(&mut l, stats, centre, spots);
+
+    // The statues: as many as fit in the ring (the place nearest the
+    // entrance is left free, for the plinth and the view of the pile), the
+    // authors of most commits nearest the entrance, on either side by
+    // turns.
+    let places = ((std::f32::consts::TAU * ring / STATUE_PITCH) as usize).saturating_sub(1);
+    let count = stats.authors.len().min(places).min(MAX_STATUES);
+    let most = stats.authors.first().map_or(1, |a| a.1).max(1) as f32;
+    for (rank, (name, commits)) in stats.authors.iter().take(count).enumerate() {
+        // A few statues stay on the side of the entrance.
+        let step = (rank / 2 + 1) as f32 * std::f32::consts::TAU / (count + 1).max(8) as f32;
+        let bearing = if rank % 2 == 0 { PI - step } else { PI + step };
+        let pos = centre + bearing_dir(bearing) * ring;
+        let plinth = 0.45 + 0.5 * ((*commits as f32).ln_1p() / most.ln_1p());
+        // Facing away from the pile.
+        let place = Place::turned(pos, PI - bearing);
+        // A band in the colour of the author's cubes round the plinth.
+        l.paint.push((
+            Transform::from_translation(pos + Vec3::Y * (plinth - 0.1))
+                .with_rotation(place.rotation())
+                .with_scale(Vec3::new(STATUE_PLINTH + 0.02, 0.07, STATUE_PLINTH + 0.02)),
+            Color::hsl(author_hue(name), 0.8, 0.5),
+        ));
+        let commits_text = if *commits == 1 { "1 commit".into() } else { format!("{commits} commits") };
+        l.captions.push(Caption {
+            pos: pos + Vec3::Y * (plinth + STATUE_H + 0.3),
+            text: format!("{name}\n{commits_text}"),
+            style: LabelStyle::Plain,
+        });
+        l.statues.push(Statue { place, name: name.clone(), plinth });
+    }
+    l
+}
+
+/// Width of a statue's plinth, and height of the figure on it.
+pub const STATUE_PLINTH: f32 = 0.7;
+pub const STATUE_H: f32 = 1.75;
+
+/// Hue (degrees) of an author's cubes in the pile of commits.
+pub fn author_hue(name: &str) -> f32 {
+    hash01(name, 31) * 360.0
 }
 
 /// Hue (degrees) for a file type. Common types get hand-picked colours,
@@ -1225,8 +1794,9 @@ pub fn book_color(key: (u16, u8)) -> Color {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    use std::f32::consts::PI;
 
     fn overlaps(a: &Aabb, b: &Aabb) -> bool {
         let eps = 1e-3;
@@ -1251,16 +1821,26 @@ mod tests {
 
     #[test]
     fn place_inverse_and_compose() {
-        let p = Place { pos: Vec3::new(3.0, 0.0, -7.0), quarter: 3 };
-        let q = Place { pos: Vec3::new(-1.0, 0.0, 2.5), quarter: 1 };
+        let p = Place::new(Vec3::new(3.0, 0.0, -7.0), 3);
+        let q = Place::new(Vec3::new(-1.0, 0.0, 2.5), 1);
         let v = Vec3::new(0.3, 1.0, -2.0);
         assert!(p.compose(p.inverse()).apply(v).abs_diff_eq(v, 1e-5));
         assert!(p.compose(q).apply(v).abs_diff_eq(p.apply(q.apply(v)), 1e-5));
         // Quarter turns must agree with Bevy's rotation convention.
         for k in 0..4 {
             let quat = Quat::from_rotation_y(k as f32 * FRAC_PI_2);
-            assert!(Place::rotate(k, v).abs_diff_eq(quat * v, 1e-5));
+            assert!(Place::new(Vec3::ZERO, k).rotate(v).abs_diff_eq(quat * v, 1e-5));
         }
+        // So must any other turn, and composing those must hold too.
+        let r = Place::turned(Vec3::new(1.0, 2.0, -4.0), 0.7);
+        let s = Place::turned(Vec3::new(-3.0, 0.0, 0.5), -2.1);
+        assert!(r.rotate(v).abs_diff_eq(Quat::from_rotation_y(0.7) * v, 1e-5));
+        assert!(r.transform().transform_point(v).abs_diff_eq(r.apply(v), 1e-5));
+        assert!(r.to_local(r.apply(v)).abs_diff_eq(v, 1e-5));
+        assert!(r.compose(r.inverse()).apply(v).abs_diff_eq(v, 1e-5));
+        assert!(r.compose(s).apply(v).abs_diff_eq(r.apply(s.apply(v)), 1e-5));
+        assert!(p.compose(r).inverse().apply(p.apply(r.apply(v))).abs_diff_eq(v, 1e-4));
+        assert!(p.is_square() && !r.is_square());
     }
 
     /// The streaming world relies on a room, its parent and its children
@@ -1274,10 +1854,19 @@ mod tests {
         let always = HashSet::new();
         for dir in dirs.iter().filter(|d| d.is_dir()) {
             let room = compute(dir, false, &always);
+            // Round rooms, and the rooms about them, are another matter
+            // (see `round_rooms_keep_their_doorways_apart`).
+            let odd = |l: &RoomLayout| l.round.is_some() || l.pending;
+            if odd(&room) {
+                continue;
+            }
             // (name, body, corridor, index of the room the corridor connects to)
             let mut rooms = vec![(dir.clone(), body(&room, Place::IDENTITY, room.floors), None)];
             for d in &room.doors {
                 let child = compute(&d.entry.path, false, &always);
+                if odd(&child) {
+                    continue;
+                }
                 rooms.push((
                     d.entry.path.clone(),
                     body(&child, d.child_place, 1),
@@ -1286,7 +1875,7 @@ mod tests {
             }
             if let Some(parent) = dir.parent() {
                 let pl = compute(parent, false, &always);
-                if let Some(d) = pl.door_to(dir) {
+                if let Some(d) = pl.door_to(dir).filter(|_| !odd(&pl)) {
                     let place = d.child_place.inverse();
                     let idx = rooms.len();
                     rooms.push((parent.to_path_buf(), body(&pl, place, pl.floors), None));
@@ -1339,6 +1928,9 @@ mod tests {
         let always = HashSet::new();
         for dir in dirs.iter().filter(|d| d.is_dir()) {
             let l = compute(dir, false, &always);
+            if l.round.is_some() || l.pending {
+                continue;
+            }
             let hw = l.width / 2.0;
             let boxes: Vec<Aabb> = l.units.iter().map(unit_box).collect();
 
@@ -1382,7 +1974,7 @@ mod tests {
                 let has_books = l
                     .books
                     .iter()
-                    .any(|book| book.center.cmpge(b.min).all() && book.center.cmple(b.max).all());
+                    .any(|book| book.place.pos.cmpge(b.min).all() && book.place.pos.cmple(b.max).all());
                 let empty_folder = l.units[i].label.as_ref().is_some_and(|name| {
                     let path = dir.join(name.trim_end_matches('/'));
                     // No files as the viewer sees them: hidden files not
@@ -1401,7 +1993,7 @@ mod tests {
             }
             // Every book sits inside some bookcase.
             for book in &l.books {
-                let c = book.center;
+                let c = book.place.pos;
                 assert!(
                     boxes.iter().any(|b| c.cmpge(b.min).all() && c.cmple(b.max).all()),
                     "{dir:?}: book {:?} is not in a bookcase",
@@ -1440,6 +2032,7 @@ mod tests {
                         stairs,
                         hearth: true,
                         plinth: false,
+                        pile: None,
                     };
                     let case = format!("{east_doors} doors, stairs {stairs}, {rows} rows");
                     let hz = hearth_z(depth, &plan).unwrap_or_else(|| panic!("{case}: no fireplace"));
@@ -1619,5 +2212,272 @@ mod tests {
         let l = compute(&root, false, &HashSet::new());
         std::fs::remove_dir_all(&root).unwrap();
         assert!(l.readme.is_none());
+    }
+
+    /// The room of a throwaway repository with `commits` commits (as far as
+    /// the layout can tell: git is not asked) by `authors` authors, a
+    /// README, `files` files and `rooms` subfolders that each become a
+    /// room. `None` where there is no git, and so no such rooms.
+    pub fn repo_room(commits: usize, authors: usize, files: usize, rooms: usize) -> Option<RoomLayout> {
+        let name = format!("fv3d-repo-{commits}-{authors}-{files}-{rooms}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join("README.md"), "# hello\n").unwrap();
+        for i in 0..files {
+            std::fs::write(root.join(format!("f{i:04}.txt")), "x").unwrap();
+        }
+        for i in 0..rooms {
+            std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
+        }
+        let l = gitlog::door(&root).map(|_| {
+            gitlog::set_stats(&root, gitlog::fake_stats(commits, authors));
+            compute(&root, false, &HashSet::new())
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+        l
+    }
+
+    /// The corners of a bookcase's footprint and its middle.
+    fn unit_points(u: &Unit) -> Vec<Vec3> {
+        let (hw, hd) = (UNIT_W / 2.0, u.kind.depth() / 2.0);
+        [(-hw, -hd), (hw, -hd), (hw, hd), (-hw, hd), (0.0, 0.0)]
+            .map(|(x, z)| u.place.apply(Vec3::new(x, 0.0, z)))
+            .to_vec()
+    }
+
+    /// Every repository's room has the pile of its commits in the middle;
+    /// all but small ones are round, larger the more commits there are,
+    /// with a dome, spotlights and statues of the authors. All keep the
+    /// doorway to the history and the README's plinth.
+    #[test]
+    fn repositories_get_rooms_by_their_size() {
+        let mut radii = Vec::new();
+        for (commits, round) in
+            [(0, false), (1, false), (49, false), (50, true), (199, true), (200, true), (999, true), (1000, true), (6000, true), (120_000, true)]
+        {
+            let Some(l) = repo_room(commits, 5, 30, 0) else { return };
+            let case = format!("{commits} commits");
+            assert!(!l.pending);
+            assert_eq!(l.round.is_some(), round, "{case}");
+            assert!(l.doors[0].arched && l.doors[0].entry.name == gitlog::ROOM_NAME, "{case}");
+            assert_eq!(l.doors.len(), 1);
+            let pile = l.pile.as_ref().expect("no pile");
+            assert_eq!(pile.spots > 0, round, "{case}");
+            assert_eq!(!l.statues.is_empty(), round, "{case}");
+            assert!(commits == 0 || !l.marks.is_empty());
+            // Each cube that shows has a face or more, none of them twice.
+            assert!(l.marks.len() <= commits && l.marks.len() <= l.faces.len() && l.faces.len() <= 5 * l.marks.len());
+            for f in &l.faces {
+                let c = f.corners.iter().sum::<Vec3>() / 4.0;
+                assert!(f.corners.iter().all(|p| ((*p - c).dot(f.normal)).abs() < 1e-4), "{case}: face askew");
+                assert!(f.normal.y >= 0.0 && (f.normal.length() - 1.0).abs() < 1e-5);
+            }
+            // The cubes: on the grid, within the pile, under the ceiling.
+            for m in &l.marks {
+                let cell = (m.min - pile.centre) / crate::pile::CUBE + Vec3::new(0.5, 0.0, 0.5);
+                assert!((cell - cell.round()).abs().max_element() < 1e-3, "{case}: cube off the grid");
+                assert!((m.max - m.min - Vec3::splat(crate::pile::CUBE)).abs().max_element() < 1e-5);
+                let c = (m.min + m.max) / 2.0;
+                assert!((c - pile.centre).xz().length() <= pile.radius && m.max.y <= pile.height + 1e-4);
+                assert!(l.contains(c, 1), "{case}: cube outside the room");
+            }
+            assert!(pile.height + 1.0 < l.ceiling(1), "{case}: pile through the ceiling");
+            assert!(!round || pile.height + PILE_HEADROOM <= l.ceiling(1) + 1e-3, "{case}: pile near the dome");
+            // Nothing stands in the pile or between it and the entrance.
+            let readme = l.readme.as_ref().expect("no plinth");
+            let from_pile = |p: Vec3| (p - pile.centre).xz().length() - pile.radius;
+            assert!(from_pile(readme.pos) > PLINTH_HALF.y + 0.5, "{case}: plinth in the pile");
+            assert!(readme.pos.x == 0.0 && readme.pos.z > pile.centre.z && readme.pos.z < -2.0);
+            for u in &l.units {
+                for p in unit_points(u) {
+                    assert!(from_pile(p) > 0.5, "{case}: bookcase in the pile");
+                    assert!(p.x.abs() > 1.0 || p.z < pile.centre.z || p.z > -0.5, "{case}: bookcase hides the pile");
+                    assert!(l.contains(p, 1), "{case}: bookcase outside the room");
+                }
+            }
+            assert_eq!(l.books.len(), 30);
+            // The statues: one for each author, around the pile, apart
+            // from one another and from the plinth.
+            if let Some(shape) = &l.round {
+                radii.push(shape.radius);
+                assert_eq!((l.width, l.depth), (2.0 * shape.radius, 2.0 * shape.radius));
+                assert_eq!(l.statues.len(), 5.min(commits));
+                assert_eq!(l.captions.len(), l.statues.len());
+                assert!((pile.centre - shape.centre).length() < 1e-4);
+                for (i, s) in l.statues.iter().enumerate() {
+                    assert!(from_pile(s.place.pos) > STATUE_PLINTH, "{case}: statue in the pile");
+                    assert!((s.place.pos - readme.pos).length() > STATUE_PLINTH + PLINTH_HALF.x);
+                    assert!((s.place.pos - shape.centre).length() < shape.radius - 3.0, "{case}: statue at the wall");
+                    for o in &l.statues[..i] {
+                        assert!((s.place.pos - o.place.pos).length() > 1.4 * STATUE_PLINTH, "{case}: statues touch");
+                    }
+                    // It faces away from the pile.
+                    assert!(s.place.rotate(Vec3::Z).dot(s.place.pos - pile.centre) > 0.0);
+                }
+            } else {
+                assert!(l.width >= PILE_ROOM_W && l.depth >= pile.radius + PILE_BEYOND - pile.centre.z);
+            }
+        }
+        // Medium, large, massive.
+        assert!(radii.windows(2).all(|w| w[0] <= w[1]), "{radii:?}");
+        assert!(radii[1] < radii[2] && radii[3] < radii[4], "{radii:?}");
+    }
+
+    /// In a round room the doorways are in the far half of the wall, as
+    /// many to a floor as in other rooms, and the rooms behind them run
+    /// into neither this room, nor its parent, nor one another; bookcases
+    /// stand along the wall, clear of the doorways; with several floors,
+    /// galleries and stairs lead to every doorway.
+    #[test]
+    fn round_rooms_keep_their_doorways_apart() {
+        for rooms in [0, 1, 2, 3, 4, 5, 6, 7, 8, 19] {
+            let Some(l) = repo_room(300, 3, 400, rooms) else { return };
+            let case = format!("{rooms} rooms");
+            let shape = l.round.as_ref().expect("not round");
+            let (centre, radius) = (shape.centre, shape.radius);
+            assert_eq!(l.doors.len(), rooms + 1);
+            assert_eq!(l.floors, if rooms + 1 > DOORS_PER_FLOOR { (rooms + 1).div_ceil(DOORS_PER_FLOOR) } else { 1 });
+            assert_eq!(l.floors > 1, shape.stairs.is_some());
+
+            // The wall goes all the way round, the entrance in the middle
+            // of its last facet.
+            let facets = &shape.facets;
+            assert!((facets[0].from + 2.0 * PI - facets.last().unwrap().to).abs() < 1e-4);
+            assert!(facets.windows(2).all(|w| (w[0].to - w[1].from).abs() < 1e-5 && w[0].to > w[0].from));
+            assert!(shape.facet_frame(facets.last().unwrap()).pos.length() < 1e-4, "{case}: entrance off the wall");
+
+            // What each room behind a doorway may take up: its corridor,
+            // and all it could be from there on.
+            let (half, deep) = (MAX_ROOM_W / 2.0 + WALL_T, 30.0);
+            let footprint = |d: &Door| -> Vec<Vec3> {
+                let mut points = Vec::new();
+                for i in 0..=26 {
+                    for k in 0..=60 {
+                        let (x, z) = (-half + 2.0 * half * i as f32 / 26.0, WALL_T - deep * k as f32 / 60.0);
+                        points.push(d.child_place.apply(Vec3::new(x, 0.0, z)));
+                    }
+                }
+                points
+            };
+            let within = |d: &Door, p: Vec3| {
+                let q = d.child_place.to_local(p);
+                q.x.abs() < half - 0.01 && q.z < WALL_T - 0.01 && q.z > -deep
+            };
+            let surfaces = l.surfaces_local(l.floors);
+            let has_height =
+                |p: Vec3, y: f32| surfaces.iter().filter_map(|s| s.height_at(p.xz())).any(|h| (h - y).abs() < 1e-3);
+            for floor in 0..l.floors {
+                let here: Vec<&Door> = l.doors.iter().filter(|d| d.floor == floor).collect();
+                assert!(here.len() <= DOORS_PER_FLOOR, "{case}: floor {floor} has {} doorways", here.len());
+                for (i, d) in here.iter().enumerate() {
+                    let y = floor as f32 * FLOOR_H;
+                    assert!(d.wall == Wall::Round && (d.point.y - y).abs() < 1e-4);
+                    assert!((d.outward.length() - 1.0).abs() < 1e-5 && d.outward.z <= 1e-6, "{case}: doorway on the near side");
+                    // On the wall, facing straight out, the room behind it
+                    // straight on from there.
+                    let on_wall = (d.point - centre).xz();
+                    assert!(on_wall.length() <= radius && on_wall.length() > radius - 0.2);
+                    assert!(on_wall.normalize().dot(d.outward.xz()) > 0.9999);
+                    assert!(d.child_place.rotate(Vec3::Z).abs_diff_eq(-d.outward, 1e-5));
+                    assert!(d.child_place.pos.abs_diff_eq(d.point + d.outward * CORRIDOR_LEN, 1e-4));
+                    assert!(d.frame().rotate(Vec3::Z).abs_diff_eq(-d.outward, 1e-5));
+                    assert!(has_height(d.point - d.outward * (GALLERY_W / 2.0), y), "{case}: no floor at a doorway");
+                    for p in footprint(d) {
+                        assert!((p - centre).xz().length() > radius + WALL_T - 0.05, "{case}: a room behind reaches in");
+                        assert!(p.z < CORRIDOR_LEN - WALL_T, "{case}: a room behind reaches the parent");
+                        for o in &here[..i] {
+                            assert!(!within(o, p), "{case}: rooms behind doorways overlap");
+                        }
+                    }
+                }
+            }
+
+            // Bookcases: against the wall, apart, clear of doorways and
+            // the stairs.
+            assert_eq!(l.books.len(), 400);
+            let ground: Vec<Place> = l
+                .doors
+                .iter()
+                .filter(|d| d.floor == 0)
+                .map(Door::frame)
+                .chain([Place::new(Vec3::ZERO, 2)])
+                .collect();
+            for (i, u) in l.units.iter().enumerate() {
+                assert_eq!(u.kind, UnitKind::Wall);
+                let points = unit_points(u);
+                for p in &points {
+                    let off = (*p - centre).xz().length();
+                    assert!(off < radius + 1e-3 && off > radius - 0.6, "{case}: bookcase {i} off the wall");
+                    for door in &ground {
+                        let q = door.to_local(*p);
+                        assert!(q.x.abs() > DOOR_W / 2.0 + 0.2 || q.z > 1.0, "{case}: bookcase {i} blocks a doorway");
+                    }
+                    if let Some((low, high)) = shape.stairs {
+                        let bearing = (p.x - centre.x).atan2(centre.z - p.z);
+                        assert!(bearing < low - 0.02 || bearing > high + 0.02, "{case}: bookcase {i} in the stairs");
+                    }
+                }
+                // It faces the middle of the room.
+                assert!(u.place.rotate(Vec3::Z).dot(centre - u.place.pos) > 0.99 * (centre - u.place.pos).length());
+                for o in &l.units[..i] {
+                    assert!((o.place.pos - u.place.pos).length() > UNIT_W + 0.04, "{case}: bookcases overlap");
+                }
+            }
+            for book in &l.books {
+                assert!((book.place.pos - centre).xz().length() < radius);
+            }
+
+            // Stairs and galleries.
+            let Some((low, high)) = shape.stairs else { continue };
+            let at = |bearing: f32, r: f32| centre + bearing_dir(bearing) * r;
+            let on_stairs = radius - STAIR_W / 2.0;
+            for flight in 0..l.floors - 1 {
+                let (y0, y1) = (flight as f32 * FLOOR_H, (flight + 1) as f32 * FLOOR_H);
+                assert!(has_height(at(low, on_stairs), y0) && has_height(at(high, on_stairs), y1));
+                // Off either end there is floor at that height.
+                assert!(has_height(at(low - 0.02, on_stairs), y0) && has_height(at(high + 0.02, on_stairs), y1));
+            }
+            // No gallery floor over the stairs, but one beside them.
+            let mid = (low + high) / 2.0;
+            for s in surfaces.iter().filter_map(|s| s.height_at(at(mid, on_stairs).xz())) {
+                let k = s / FLOOR_H;
+                assert!(s == 0.0 || (k - k.round()).abs() > 0.1, "{case}: floor at {s} over the stairs");
+            }
+            assert!(shape.atrium() < radius - STAIR_W - STAIR_RAIL_T - 1.2, "{case}: gallery too narrow beside the stairs");
+            for k in 1..l.floors {
+                assert!(has_height(at(mid, shape.atrium() + 0.6), k as f32 * FLOOR_H));
+            }
+            // The stairs are on the entrance's left, clear of the doorways.
+            assert!(low > -PI + 0.2 && high < -FRAC_PI_2 - 0.15);
+            // The middle is open above the ground floor.
+            let heights: Vec<f32> = surfaces.iter().filter_map(|s| s.height_at(centre.xz())).collect();
+            assert_eq!(heights, vec![0.0]);
+        }
+    }
+
+    /// The room of a repository isn't laid out until git has read its
+    /// history, and is like any other folder's if git can't.
+    #[test]
+    fn repositories_wait_for_git() {
+        let root = std::env::temp_dir().join(format!("fv3d-norepo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // An empty `.git` is nothing git can read.
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("d/a/b")).unwrap();
+        if gitlog::door(&root).is_some() {
+            let mut l = compute(&root, false, &HashSet::new());
+            for _ in 0..500 {
+                if !l.pending {
+                    break;
+                }
+                assert!(l.doors.is_empty() && l.books.is_empty());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                l = compute(&root, false, &HashSet::new());
+            }
+            assert!(!l.pending && l.pile.is_none() && l.round.is_none());
+            assert_eq!(l.doors.len(), 2);
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }
