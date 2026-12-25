@@ -35,15 +35,15 @@
 //! The lamps and fires are not light entities: `portal_clip.wesl` lights
 //! each room's geometry by that room's own lamps, so light doesn't pass
 //! through walls into other rooms, and costs the same however many rooms
-//! are in view. Only the spotlights on a repository's pile of commits are
-//! (see `Spot`), for the shadows they cast.
+//! are in view. The spotlights on a repository's pile of commits cast
+//! shadows all the same: from shadow maps drawn once, when the room is
+//! built (see `shadow.rs`), which the shader looks things up in.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
-use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, MeshTag, PrimitiveTopology};
 use bevy::pbr::{ExtendedMaterial, MaterialExtension};
 use bevy::prelude::*;
@@ -59,6 +59,7 @@ use crate::pcb;
 use crate::player::{EYE_HEIGHT, Player};
 
 mod rotunda;
+mod shadow;
 
 const SPAWNS_PER_FRAME: usize = 2;
 /// Directory listings read per frame while exploring the known rooms.
@@ -100,9 +101,14 @@ const LABEL_RANGE: f32 = 16.0;
 const MAX_EDGES: usize = 11;
 /// `vec4`s per cell for its lights in the shader's buffer, after its window:
 /// two rows of lamps (first lamp and count, step to the next and which lamp
-/// blinks), a fire (position and phase, whether there is one) and two rings
-/// of lamps (see [`RingLight::rows`]).
-const LIGHT_ROWS: usize = 10;
+/// blinks), a fire (position and phase, whether there is one), two rings
+/// of lamps (see [`RingLight::rows`]) and the spotlights on a pile of
+/// commits (see [`spot_rows`]).
+const LIGHT_ROWS: usize = 10 + SPOT_ROWS;
+/// Most spotlights in a room, and the `vec4`s they take in the shader's
+/// buffer. Must match `portal_clip.wesl`.
+const MAX_SPOTS: usize = 4;
+const SPOT_ROWS: usize = MAX_SPOTS + 2;
 /// `vec4`s per cell in the shader's buffer: its window (a header and the
 /// edges) and its lights. Must match `portal_clip.wesl`.
 const SLOT_STRIDE: usize = MAX_EDGES + 1 + LIGHT_ROWS;
@@ -130,11 +136,19 @@ type Groups = Vec<(Mat, Vec<(Transform, [f32; 4])>)>;
 struct PortalClip {
     #[storage(100, read_only)]
     windows: Handle<ShaderBuffer>,
+    /// The shadow maps of all spotlights (see [`ShadowMaps`]).
+    #[storage(101, read_only)]
+    shadows: Handle<ShaderBuffer>,
 }
 
 impl MaterialExtension for PortalClip {
     fn fragment_shader() -> ShaderRef {
         "embedded://museum_file_explorer/portal_clip.wesl".into()
+    }
+
+    // Nothing is lit by lights as Bevy has them.
+    fn enable_shadows() -> bool {
+        false
     }
 }
 
@@ -143,6 +157,14 @@ impl MaterialExtension for PortalClip {
 struct ClipWindows {
     buffer: Handle<ShaderBuffer>,
     data: Vec<[f32; 4]>,
+}
+
+/// The buffer behind `PortalClip::shadows`: a pool of [`shadow::LAYERS`]
+/// shadow maps, one per spotlight that has one, shared by all rooms as
+/// their materials are. `Explorer` hands the layers out.
+#[derive(Resource)]
+struct ShadowMaps {
+    buffer: Handle<ShaderBuffer>,
 }
 
 pub struct WorldPlugin;
@@ -189,6 +211,8 @@ pub struct Explorer {
     despawn_all: bool,
     /// Unused window slots (see `ClipWindows`).
     free_slots: Vec<u32>,
+    /// Unused layers of the shadow maps (see `ShadowMaps`).
+    free_layers: Vec<u32>,
 }
 
 /// A spawned room's entities.
@@ -207,6 +231,10 @@ struct Spawned {
     fire: [[f32; 4]; 2],
     /// The room's lamps, likewise, if they hang in a ring.
     ring: [[f32; 4]; 2],
+    /// The spotlights on the room's pile of commits, likewise (see
+    /// [`spot_rows`]), and the layers of the shadow maps they hold.
+    spots: [[f32; 4]; SPOT_ROWS],
+    layers: Vec<u32>,
     /// Window slots of the room's and corridor's meshes (`MeshTag`).
     room_slot: u32,
     corridor_slot: u32,
@@ -377,6 +405,7 @@ impl Explorer {
             spawned: HashMap::new(),
             despawn_all: false,
             free_slots: (1..SLOTS as u32).rev().collect(),
+            free_layers: (0..shadow::LAYERS as u32).rev().collect(),
         };
         e.restart(start);
         e
@@ -589,9 +618,12 @@ fn setup_assets(
 ) {
     let data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
     let buffer = buffers.add(ShaderBuffer::from(data.clone()));
+    let shadows = buffers.add(ShaderBuffer::from(vec![0u32; shadow::LAYERS * shadow::LAYER_WORDS]));
     let extension = PortalClip {
         windows: buffer.clone(),
+        shadows: shadows.clone(),
     };
+    commands.insert_resource(ShadowMaps { buffer: shadows });
     commands.insert_resource(ClipWindows { buffer, data });
     let mut add = |base: StandardMaterial| {
         materials.add(RoomMaterial {
@@ -813,6 +845,8 @@ fn stream_rooms(
     assets: Res<Assets3d>,
     mut meshes: ResMut<Assets<Mesh>>,
     labels: Query<(Entity, &WorldLabel)>,
+    shadows: Res<ShadowMaps>,
+    mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
     let explorer = &mut *explorer;
 
@@ -829,6 +863,7 @@ fn stream_rooms(
             commands.entity(s.root).despawn();
             explorer.free_slot(s.room_slot);
             explorer.free_slot(s.corridor_slot);
+            explorer.free_layers.extend(s.layers);
         }
     }
     for (e, label) in &labels {
@@ -855,8 +890,18 @@ fn stream_rooms(
         let layout = explorer.layout(&path);
         let place = explorer.places[&path];
         let slots = (explorer.alloc_slot(), explorer.alloc_slot());
-        let s = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, slots);
+        let (s, maps) = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, slots, &mut explorer.free_layers);
         explorer.spawned.insert(path, s);
+        // Touching the buffer sends all of it to the GPU again: only when
+        // there is something new in it.
+        if !maps.is_empty()
+            && let Some(mut buffer) = buffers.get_mut(&shadows.buffer)
+            && let Some(gpu) = buffer.cast_slice_mut::<u32>()
+        {
+            for (layer, map) in maps {
+                gpu[layer as usize * shadow::LAYER_WORDS..][..shadow::LAYER_WORDS].copy_from_slice(&map);
+            }
+        }
     }
 }
 
@@ -945,8 +990,9 @@ fn cull_rooms(
     // The windows and lights for the shader. The cell the camera is in
     // isn't clipped.
     let mut data = vec![[0.0f32; 4]; SLOTS * SLOT_STRIDE];
-    let mut write = |slot: u32, cell: Cell, lights: [[[f32; 4]; 2]; 3], rings: [[[f32; 4]; 2]; 2]| {
-        let lights: Vec<[f32; 4]> = lights.into_iter().flatten().chain(rings.into_iter().flatten()).collect();
+    type Pairs<const N: usize> = [[[f32; 4]; 2]; N];
+    let mut write = |slot: u32, cell: Cell, lights: Pairs<3>, rings: Pairs<2>, spots: [[f32; 4]; SPOT_ROWS]| {
+        let lights: Vec<[f32; 4]> = lights.into_iter().flatten().chain(rings.into_iter().flatten()).chain(spots).collect();
         if slot == 0 {
             return;
         }
@@ -958,12 +1004,13 @@ fn cull_rooms(
     };
     const NONE: [[f32; 4]; 2] = [[0.0; 4]; 2];
     for (path, s) in &explorer.spawned {
-        write(s.room_slot, Cell::Room(path.clone()), [s.lamps, NONE, s.fire], [s.ring, NONE]);
+        write(s.room_slot, Cell::Room(path.clone()), [s.lamps, NONE, s.fire], [s.ring, NONE], s.spots);
         // A corridor is lit from both ends: by its room's lamps and by
         // the parent's.
         let parent = path.parent().and_then(|p| explorer.spawned.get(p));
         let (lamps, ring) = parent.map_or((NONE, NONE), |p| (p.lamps, p.ring));
-        write(s.corridor_slot, Cell::Corridor(path.clone()), [s.lamps, lamps, NONE], [s.ring, ring]);
+        // The spotlights are aimed at the pile, and stay in the room.
+        write(s.corridor_slot, Cell::Corridor(path.clone()), [s.lamps, lamps, NONE], [s.ring, ring], [[0.0; 4]; SPOT_ROWS]);
     }
     if data != clip.data
         && let Some(mut buffer) = buffers.get_mut(&clip.buffer)
@@ -1138,10 +1185,6 @@ struct Builder {
     /// Flat faces that aren't sides of boxes.
     quads: Vec<(Quad, Mat)>,
     solids: Vec<Obb>,
-    /// Boxes that cast shadows in the light of the spotlights, and whether
-    /// `block` currently adds to them.
-    casters: Vec<(Transform, Mat)>,
-    casting: bool,
     /// The room's lamps, if they hang in a ring, and the spotlights on its
     /// pile of commits.
     ring: Option<RingLight>,
@@ -1160,13 +1203,7 @@ struct Builder {
 impl Builder {
     /// What `block` currently adds to.
     fn target(&mut self) -> &mut Vec<(Transform, Mat)> {
-        if self.casting {
-            &mut self.casters
-        } else if self.in_corridor {
-            &mut self.corridor
-        } else {
-            &mut self.meshes
-        }
+        if self.in_corridor { &mut self.corridor } else { &mut self.meshes }
     }
 
     /// Adds a box given by room-local min/max corners.
@@ -1486,8 +1523,6 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         corridor_arches: Vec::new(),
         quads: Vec::new(),
         solids: Vec::new(),
-        casters: Vec::new(),
-        casting: false,
         ring: None,
         spots: Vec::new(),
         labels: Vec::new(),
@@ -1518,11 +1553,9 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     if let Some(shape) = &l.round {
         rotunda::shell(&mut b, assets, l, shape, floors);
     }
-    b.casting = true;
     for statue in &l.statues {
         rotunda::statue(&mut b, assets, statue);
     }
-    b.casting = false;
     if let Some(pile) = &l.pile {
         for &(min, max) in &pile.solids {
             b.solids.push(place.boxed(min, max));
@@ -1856,7 +1889,8 @@ fn spawn_room(
     l: &RoomLayout,
     place: Place,
     (room_slot, corridor_slot): (u32, u32),
-) -> Spawned {
+    free_layers: &mut Vec<u32>,
+) -> (Spawned, Vec<(u32, Vec<u32>)>) {
     let floors = l.floors.max(1);
     let (b, lights) = build_room(assets, l, place, floors);
 
@@ -1868,7 +1902,6 @@ fn spawn_room(
         corridor_arches,
         quads,
         solids,
-        casters,
         ring,
         spots,
         labels,
@@ -1942,6 +1975,10 @@ fn spawn_room(
     }
 
     type Faces = (Vec<(Arch, Mat)>, Vec<(Quad, Mat)>);
+    // What the spotlights' shadow maps are drawn from: all the triangles
+    // of the room's meshes (room space; not the corridor's), if it has
+    // spotlights.
+    let mut casters: Option<Vec<[Vec3; 3]>> = (!spots.is_empty()).then(Vec::new);
     let mut spawn_meshes = |mut groups: Groups, (arches, quads): Faces, painted: (&[Prism], &[Face]), slot: u32, casts: bool| {
         // Arches and other faces go into the mesh of their material's
         // boxes, prisms and coloured faces into that of the painted ones.
@@ -1976,41 +2013,35 @@ fn spawn_room(
                             buf.quad(face.corners, [face.normal; 4], uvs, face.color.to_linear().to_f32_array());
                         }
                     }
-                    let mut mesh = p.spawn((
+                    if let Some(casters) = casters.as_mut().filter(|_| casts) {
+                        casters.extend(buf.triangles());
+                    }
+                    p.spawn((
                         Mesh3d(mesh_assets.add(buf.finish())),
                         MeshMaterial3d(mat),
                         MeshTag::new(slot),
                     ));
-                    if !casts {
-                        mesh.insert(NotShadowCaster);
-                    }
                 }
             })
             .id()
     };
-    let none = || (Vec::new(), Vec::new());
-    let meshes = spawn_meshes(groups, (arches, quads), (&l.prisms, &[]), room_slot, false);
+    let meshes = spawn_meshes(groups, (arches, quads), (&l.prisms, &l.faces), room_slot, true);
     let corridor = spawn_meshes(group_by_material(corridor), (corridor_arches, Vec::new()), (&[], &[]), corridor_slot, false);
-    // The pile of commits and the statues round it cast shadows in the
-    // light of the spotlights, which are real lights (see `Spot`). Both
-    // are shown and hidden with the rest of the room.
-    let casters = spawn_meshes(group_by_material(casters), none(), (&[], &l.faces), room_slot, true);
-    commands.entity(casters).insert(ChildOf(meshes));
-    commands.entity(meshes).with_children(|p| {
-        for spot in &spots {
-            p.spawn((
-                SpotLight {
-                    color: Color::srgb(1.0, 0.92, 0.78),
-                    intensity: spot.lumens,
-                    range: spot.range,
-                    inner_angle: spot.inner,
-                    outer_angle: spot.outer,
-                    shadow_maps_enabled: true,
-                    ..default()
-                },
-                Transform::from_translation(spot.at).looking_at(spot.target, Vec3::Y),
-            ));
-        }
+    // The spotlights' shadow maps, for as many of them as there are layers
+    // left: the others shine through everything. Each map on a thread of
+    // its own.
+    let layers: Vec<Option<u32>> = spots.iter().map(|_| free_layers.pop()).collect();
+    let casters = casters.unwrap_or_default();
+    let maps: Vec<(u32, Vec<u32>)> = std::thread::scope(|scope| {
+        let drawing: Vec<_> = spots
+            .iter()
+            .zip(&layers)
+            .filter_map(|(spot, layer)| {
+                let (view, casters) = (spot.view(), &casters);
+                layer.map(|layer| (layer, scope.spawn(move || shadow::pack(&shadow::rasterise(&view, shadow::SIZE, casters)))))
+            })
+            .collect();
+        drawing.into_iter().map(|(layer, map)| (layer, map.join().expect("drawing a shadow map failed"))).collect()
     });
     // The moving parts of the fire, each an entity of its own (see
     // `animate_fires`).
@@ -2021,7 +2052,6 @@ fn spawn_room(
                 Mesh3d(assets.tongue.clone()),
                 MeshMaterial3d(mat.clone()),
                 MeshTag::new(room_slot),
-                NotShadowCaster,
                 Transform::from_translation(flame.base),
                 flame,
             ));
@@ -2033,7 +2063,6 @@ fn spawn_room(
                 Mesh3d(assets.tongue.clone()),
                 MeshMaterial3d(mat.clone()),
                 MeshTag::new(room_slot),
-                NotShadowCaster,
                 Transform::from_scale(Vec3::ZERO),
                 Lick {
                     from: licks.unwrap(),
@@ -2046,7 +2075,6 @@ fn spawn_room(
                 Mesh3d(assets.puff.clone()),
                 MeshMaterial3d(assets.smoke.clone()),
                 MeshTag::new(room_slot),
-                NotShadowCaster,
                 Transform::from_scale(Vec3::ZERO),
                 SmokePuff {
                     smoke: smoke.unwrap(),
@@ -2068,6 +2096,7 @@ fn spawn_room(
         }
     };
     let ring = ring.map_or([[0.0; 4]; 2], |ring| ring.rows(place));
+    let spots = spot_rows(&spots, &layers, place);
     let fire = fire.map_or([[0.0; 4]; 2], |at| {
         // A phase, so neighbouring fires don't flicker in step.
         let phase = at.z * 1.37 + place.pos.x * 0.71;
@@ -2167,16 +2196,19 @@ fn spawn_room(
         }
     }
 
-    Spawned {
+    let spawned = Spawned {
         root,
         meshes,
         corridor,
         lamps,
         fire,
         ring,
+        spots,
+        layers: layers.into_iter().flatten().collect(),
         room_slot,
         corridor_slot,
-    }
+    };
+    (spawned, maps)
 }
 
 /// Boxes grouped by material, each with a white vertex colour.
@@ -2211,20 +2243,49 @@ struct Quad {
     normals: [Vec3; 4],
 }
 
-/// A spotlight on a pile of commits, in room space. Unlike all other
-/// lights (which the shader works out for itself, see the module docs),
-/// these are lights as Bevy has them, so that the pile and the statues
-/// cast shadows in them. Their light is not kept to their own room, but
-/// falls on little else: they are aimed at the pile, and no wider.
+/// A spotlight on a pile of commits, in room space. Like all other lights
+/// the shader works it out for itself (see the module docs), but what its
+/// light doesn't reach is in shadow, by a shadow map (see `shadow.rs`).
 #[derive(Clone, Copy, Debug)]
 struct Spot {
     at: Vec3,
     target: Vec3,
-    /// Angles from its axis at which its light is still full, and ends.
-    inner: f32,
+    /// Angles from its axis at which its light ends, and is still full.
     outer: f32,
-    lumens: f32,
-    range: f32,
+    inner: f32,
+    /// Luminous intensity, as `LAMP_COLOR` in the shader is.
+    light: f32,
+    /// Its shadow map: the tangent of half its field of view, and the
+    /// distance it reaches to, which is also the light's range.
+    tan: f32,
+    far: f32,
+}
+
+impl Spot {
+    /// How its shadow map looks at the room.
+    fn view(&self) -> shadow::View {
+        shadow::View::new(self.at, self.target, self.tan, self.far)
+    }
+}
+
+/// The spotlights of a room at `place` as in the shader's buffer: for each
+/// of up to [`MAX_SPOTS`], its position in world space, with 0 for none,
+/// one more than the layer of its shadow map (`layers`), or -1 if it has
+/// none; then what they have in common: where they are aimed and how
+/// bright they are; and the cosines of the angles at which their light ends
+/// and is full, and their shadow maps' field of view and reach (see
+/// [`Spot`]).
+fn spot_rows(spots: &[Spot], layers: &[Option<u32>], place: Place) -> [[f32; 4]; SPOT_ROWS] {
+    let mut rows = [[0.0; 4]; SPOT_ROWS];
+    let Some(first) = spots.first() else { return rows };
+    for (row, (spot, layer)) in rows.iter_mut().zip(spots.iter().zip(layers)).take(MAX_SPOTS) {
+        let at = place.apply(spot.at);
+        *row = [at.x, at.y, at.z, layer.map_or(-1.0, |layer| layer as f32 + 1.0)];
+    }
+    let target = place.apply(first.target);
+    rows[MAX_SPOTS] = [target.x, target.y, target.z, first.light];
+    rows[MAX_SPOTS + 1] = [first.outer.cos(), first.inner.cos(), first.tan, first.far];
+    rows
 }
 
 /// Lamps evenly spaced round a ring, in room space: a round room's.
@@ -2429,6 +2490,11 @@ impl MeshBuf {
         let facing = (corners[2] - corners[0]).cross(corners[3] - corners[1]);
         let order = if facing.dot(normals.iter().sum()) >= 0.0 { [0, 1, 2, 0, 2, 3] } else { [0, 2, 1, 0, 3, 2] };
         self.indices.extend(order.map(|i| base + i));
+    }
+
+    /// The corners of its triangles.
+    fn triangles(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        self.indices.as_chunks::<3>().0.iter().map(|t| t.map(|i| Vec3::from(self.positions[i as usize])))
     }
 
     fn finish(self) -> Mesh {
@@ -3210,18 +3276,18 @@ mod tests {
             let (b, lights) = build_room(&test_assets(), &l, Place::IDENTITY, l.floors);
             assert!(lights.is_empty() && b.ring.is_some());
             // The spotlights hang over the floor around the pile, under the
-            // dome, and are aimed at the pile; it and the statues cast
-            // shadows, nothing else does.
+            // dome, and are aimed at the pile, which their shadow maps
+            // take in all of.
             let pile = l.pile.as_ref().unwrap();
             assert_eq!(b.spots.len(), pile.spots.len());
             for s in &b.spots {
                 let off = (s.at - pile.centre).xz().length();
                 assert!(off > pile.radius + 1.0 && off < shape.radius - 1.0 && s.at.y < l.ceiling(l.floors));
                 assert!((s.target - pile.centre).xz().length() < 1e-4 && s.target.y <= pile.height);
-                assert!(s.inner < s.outer && s.outer < std::f32::consts::FRAC_PI_2 && s.lumens > 0.0);
-                assert!(s.range > s.at.distance(s.target) + pile.radius);
+                assert!(s.inner < s.outer && s.outer < std::f32::consts::FRAC_PI_2 && s.light > 0.0);
+                assert!(s.tan >= s.outer.tan() && s.far > s.at.distance(s.target) + pile.radius);
             }
-            assert!(!b.casters.is_empty() && b.casters.len() < b.meshes.len());
+            assert!(b.spots.len() <= MAX_SPOTS);
             let finite = |tf: &Transform| tf.translation.is_finite() && tf.scale.is_finite() && tf.rotation.is_finite();
             assert!(b.meshes.iter().chain(&b.corridor).all(|(tf, _)| finite(tf)));
             assert!(b.quads.iter().all(|(q, _)| q.corners.iter().chain(&q.normals).all(|v| v.is_finite())));
@@ -3278,6 +3344,67 @@ mod tests {
                 assert!(at.abs_diff_eq(place.apply(ring.at(i)), 1e-4), "light {i}");
             }
         }
+    }
+
+    /// The shader is given the spotlights in world space, and looks things
+    /// up in shadow maps that were drawn in room space: wherever the room
+    /// is, both see a point in the same place.
+    #[test]
+    fn spotlights_are_placed_as_the_shader_has_them() {
+        let spot = |x: f32| Spot {
+            at: Vec3::new(x, 9.0, -14.0),
+            target: Vec3::new(0.0, 2.0, -9.0),
+            outer: 0.5,
+            inner: 0.3,
+            light: 7.0,
+            tan: 0.6,
+            far: 30.0,
+        };
+        let spots = [spot(4.0), spot(-5.0), spot(1.0)];
+        let layers = [Some(0), None, Some(7)];
+        assert_eq!(spot_rows(&[], &[], Place::IDENTITY), [[0.0; 4]; SPOT_ROWS]);
+        for place in [Place::IDENTITY, Place::new(Vec3::new(3.0, 4.8, 2.0), 3), Place::turned(Vec3::new(-7.0, 0.0, 1.0), 1.1)] {
+            let rows = spot_rows(&spots, &layers, place);
+            assert_eq!([rows[0][3], rows[1][3], rows[2][3], rows[3][3]], [1.0, -1.0, 8.0, 0.0]);
+            let [.., aim, shape] = rows;
+            assert_eq!((aim[3], shape[2], shape[3]), (7.0, 0.6, 30.0));
+            assert!(shape[0] < shape[1] && (shape[0] - 0.5f32.cos()).abs() < 1e-6);
+            for (spot, row) in spots.iter().zip(rows) {
+                let world = shadow::View::new(Vec3::new(row[0], row[1], row[2]), Vec3::new(aim[0], aim[1], aim[2]), shape[2], shape[3]);
+                for p in [Vec3::new(0.3, 0.0, -8.0), Vec3::new(-6.0, 3.0, -2.0), spot.target] {
+                    let (here, there) = (spot.view().local(p), world.local(place.apply(p)));
+                    assert!(here.abs_diff_eq(there, 1e-3), "{here} {there}");
+                }
+            }
+        }
+    }
+
+    /// A repository's room has a shadow map for each spotlight while there
+    /// are layers left, and none after that; the maps have the pile in
+    /// them.
+    #[test]
+    fn repo_rooms_get_shadow_maps_while_there_are_layers() {
+        let Some(l) = layout::tests::repo_room(3000, 3, 20, 4) else { return };
+        let spots = l.pile.as_ref().unwrap().spots.len();
+        assert!(spots >= 2);
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut free = vec![5];
+        let started = std::time::Instant::now();
+        let (s, maps) = spawn_room(&mut world.commands(), &test_assets(), &mut meshes, &l, Place::IDENTITY, (1, 2), &mut free);
+        println!("spawned with {} of {spots} shadow maps in {:?}", maps.len(), started.elapsed());
+        assert!(free.is_empty() && s.layers == [5] && maps.len() == 1);
+        let (layer, map) = &maps[0];
+        assert_eq!((*layer, map.len()), (5, shadow::LAYER_WORDS));
+        // Most of what the spotlight looks at is there, and at more than
+        // one distance.
+        let seen = map.iter().filter(|w| **w != u32::MAX).count();
+        assert!(seen > shadow::LAYER_WORDS / 2, "{seen}");
+        let depths: HashSet<u32> = map.iter().map(|w| (w & 0xffff) >> 8).collect();
+        assert!(depths.len() > 8);
+        let with_map = s.spots[..MAX_SPOTS].iter().filter(|r| r[3] == 6.0).count();
+        let without = s.spots[..MAX_SPOTS].iter().filter(|r| r[3] == -1.0).count();
+        assert_eq!((with_map, without), (1, spots - 1));
     }
 
     fn assert_no_z_fighting(l: &RoomLayout) {

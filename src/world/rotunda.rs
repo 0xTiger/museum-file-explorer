@@ -183,7 +183,8 @@ pub(super) fn shell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, round: &
         let distance = radius.hypot(height - target.y);
         // Wide enough for all of the pile.
         let angle = ((pile.radius + 0.6) / distance).atan();
-        for &bearing in &pile.spots {
+        let outer = (angle * 1.3).min(1.4);
+        for &bearing in pile.spots.iter().take(MAX_SPOTS) {
             let at = pile.centre + bearing_dir(bearing) * radius + up(height);
             // A can, with the light in its mouth, tipped towards the pile.
             let aim = (target - at).normalize();
@@ -201,11 +202,13 @@ pub(super) fn shell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, round: &
             b.spots.push(Spot {
                 at,
                 target,
+                outer,
                 inner: angle * 0.85,
-                outer: (angle * 1.3).min(1.4),
                 // As bright at the pile however far from it.
-                lumens: 4.0 * std::f32::consts::PI * SPOT_LIGHT * distance * distance,
-                range: 3.0 * distance,
+                light: SPOT_LIGHT * distance * distance,
+                // The map takes in all of the light, and a little more.
+                tan: outer.tan() * 1.05,
+                far: 3.0 * distance,
             });
         }
     }

@@ -11,10 +11,20 @@
 //   one more than the number of the lamp that blinks, or 0);
 // - a fire, as (position, flicker phase) and (x = whether there is one);
 // - two rings of lamps, each as (centre on the floor, count) and (radius,
-//   height, angle of the first lamp from +x towards +z).
+//   height, angle of the first lamp from +x towards +z);
+// - the spotlights on a pile of commits: for each of up to `MAX_SPOTS`,
+//   (position, 0 for none, one more than the layer of its shadow map, or
+//   less than 0 if it has none), then (where they are aimed, brightness)
+//   and (cosine of the angle from their axis where their light ends, cosine
+//   of that where it is full, tangent of half the angle their shadow maps
+//   take in, how far those and their light reach).
 //
-// The spotlights on a pile of commits are not among these: they are lights
-// as Bevy has them, and come with the standard lighting.
+// `shadows` holds the spotlights' shadow maps, which are drawn when a room
+// is built (see `shadow.rs`): `SHADOW_SIZE` pixels a side, row after row,
+// layer after layer, two pixels to a `u32` with the first in its low half.
+// A pixel is how far from the spotlight the nearest thing seen in it is,
+// along the spotlight's axis, from 0 to 65535 for as far as the map
+// reaches.
 //
 // Slot 0 is never clipped, and has no lights.
 
@@ -28,11 +38,18 @@ import bevy_pbr::render::{
 };
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<storage, read> windows: array<vec4<f32>>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var<storage, read> shadows: array<u32>;
 
-// Must match `MAX_EDGES`, `LIGHT_ROWS` and `SLOT_STRIDE` in world.rs.
+// Must match `MAX_EDGES`, `MAX_SPOTS`, `LIGHT_ROWS` and `SLOT_STRIDE` in
+// world.rs.
 const MAX_EDGES: u32 = 11u;
+const MAX_SPOTS: u32 = 4u;
 const LIGHTS_AT: u32 = MAX_EDGES + 1u;
-const SLOT_STRIDE: u32 = LIGHTS_AT + 10u;
+const SLOT_STRIDE: u32 = LIGHTS_AT + 10u + MAX_SPOTS + 2u;
+// Must match `SIZE`, `NORMAL_BIAS` and `DEPTH_BIAS` in shadow.rs.
+const SHADOW_SIZE: i32 = 1024;
+const SHADOW_NORMAL_BIAS: f32 = 1.5;
+const SHADOW_DEPTH_BIAS: f32 = 0.02;
 // Most lights of a ring that are gone through.
 const MAX_RING: i32 = 16;
 
@@ -42,6 +59,8 @@ const LAMP_COLOR: vec3<f32> = vec3(55704.0, 38650.0, 21170.0);
 const LAMP_RANGE: f32 = 16.0;
 const FIRE_COLOR: vec3<f32> = vec3(17507.0, 4592.0, 580.0);
 const FIRE_RANGE: f32 = 9.0;
+// A spotlight's linear colour, to be multiplied by its brightness.
+const SPOT_COLOR: vec3<f32> = vec3(1.0, 0.8228, 0.5711);
 
 // Vertex alpha of the boxes a glint sweeps across (they are opaque all the
 // same). Must match `GLINT_ALPHA` in layout.rs.
@@ -118,6 +137,77 @@ fn ring_light(p: vec3<f32>, n: vec3<f32>, row: u32) -> vec3<f32> {
     return light;
 }
 
+// Whether the pixel at (`x`, `y`) of the shadow map in `layer` has nothing
+// nearer to the spotlight than `depth` (1), or something (0). Nothing is in
+// shadow outside the map.
+fn shadow_pixel(layer: u32, x: i32, y: i32, depth: f32) -> f32 {
+    if x < 0 || y < 0 || x >= SHADOW_SIZE || y >= SHADOW_SIZE {
+        return 1.0;
+    }
+    let size = u32(SHADOW_SIZE);
+    let i = (layer * size + u32(y)) * size + u32(x);
+    let stored = (shadows[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu;
+    return step(depth, f32(stored) / 65535.0);
+}
+
+// How much of the light of the spotlight at `at`, shining along `axis`,
+// reaches `p` (with normal `n`), from 0 to 1, by its shadow map in `layer`,
+// which takes in what is within `tan_half` of the axis as far as `far`.
+// Must do as `View::lit` in shadow.rs does.
+fn spot_shadow(p: vec3<f32>, n: vec3<f32>, at: vec3<f32>, axis: vec3<f32>, tan_half: f32, far: f32, layer: u32) -> f32 {
+    // The map's up is the world's.
+    let right = normalize(cross(axis, vec3(0.0, 1.0, 0.0)));
+    let up = cross(right, axis);
+    // Looked up a little off the surface and nearer to the light, so that
+    // the surface isn't in its own shadow: by so many of the map's pixels,
+    // which are larger the further from the light.
+    let pixel = 2.0 * dot(p - at, axis) * tan_half / f32(SHADOW_SIZE);
+    let v = p + n * (SHADOW_NORMAL_BIAS * pixel) - at;
+    let z = dot(v, axis);
+    if z <= 0.0 {
+        return 1.0;
+    }
+    let s = vec2(dot(v, right), dot(v, up)) / (z * tan_half);
+    let px = (s * 0.5 + 0.5) * f32(SHADOW_SIZE) - 0.5;
+    let corner = floor(px);
+    let f = px - corner;
+    let c = vec2<i32>(corner);
+    let depth = (z - SHADOW_DEPTH_BIAS) / far;
+    // The four pixels around it, blended.
+    return mix(
+        mix(shadow_pixel(layer, c.x, c.y, depth), shadow_pixel(layer, c.x + 1, c.y, depth), f.x),
+        mix(shadow_pixel(layer, c.x, c.y + 1, depth), shadow_pixel(layer, c.x + 1, c.y + 1, depth), f.x),
+        f.y,
+    );
+}
+
+// Light from the spotlights at `row`: only within their cones, and not
+// where something is between.
+fn spot_light(p: vec3<f32>, n: vec3<f32>, row: u32) -> vec3<f32> {
+    let aim = windows[row + MAX_SPOTS];
+    let shape = windows[row + MAX_SPOTS + 1u];
+    var light = vec3(0.0);
+    for (var i = 0u; i < MAX_SPOTS; i++) {
+        let spot = windows[row + i];
+        if spot.w == 0.0 {
+            break;
+        }
+        let to = p - spot.xyz;
+        let axis = normalize(aim.xyz - spot.xyz);
+        let cone = smoothstep(shape.x, shape.y, dot(normalize(to), axis));
+        // Nothing to look up for what is outside the cone or faces away.
+        if cone <= 0.0 || dot(n, to) >= 0.0 {
+            continue;
+        }
+        var lit = 1.0;
+        if spot.w > 0.0 {
+            lit = spot_shadow(p, n, spot.xyz, axis, shape.z, shape.w, u32(spot.w) - 1u);
+        }
+        light += point_light(p, n, spot.xyz, SPOT_COLOR * aim.w, shape.w) * (cone * lit);
+    }
+    return light;
+}
+
 // Light from all the lights of the cell in `slot`.
 fn cell_light(p: vec3<f32>, n: vec3<f32>, slot: u32) -> vec3<f32> {
     if slot == 0u {
@@ -125,7 +215,8 @@ fn cell_light(p: vec3<f32>, n: vec3<f32>, slot: u32) -> vec3<f32> {
     }
     let base = slot * SLOT_STRIDE + LIGHTS_AT;
     var light = lamp_row(p, n, base) + lamp_row(p, n, base + 2u)
-        + ring_light(p, n, base + 6u) + ring_light(p, n, base + 8u);
+        + ring_light(p, n, base + 6u) + ring_light(p, n, base + 8u)
+        + spot_light(p, n, base + 10u);
     if windows[base + 5u].x > 0.0 {
         let fire = windows[base + 4u];
         // A few incommensurate sines read as an irregular flicker.
