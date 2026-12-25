@@ -377,6 +377,17 @@ pub struct Readme {
 /// across. Must match `GLINT_ALPHA` in `portal_clip.wesl`, which draws it.
 pub const GLINT_ALPHA: f32 = 0.5;
 
+/// A flat piece standing on the floor whose sides needn't be square to one
+/// another: a stretch of a branch path in a git history hall, cut to meet
+/// the next one at a bend.
+pub struct Prism {
+    /// Its corners on the floor (x, z; local), in order round it.
+    pub corners: [Vec2; 4],
+    /// How high it stands.
+    pub top: f32,
+    pub color: Color,
+}
+
 /// A commit's mark on the floor of a git history hall, which can be read
 /// like a book.
 pub struct Mark {
@@ -410,6 +421,8 @@ pub enum LabelStyle {
     Git,
     /// A milestone where the month changes.
     Month,
+    /// The branches and tags that point at a commit, over its star.
+    Ref,
 }
 
 /// A floating label at a point in the room (local).
@@ -452,6 +465,8 @@ pub struct RoomLayout {
     /// git history hall's floor. Those with an alpha of [`GLINT_ALPHA`] are
     /// as opaque as the rest, but glint.
     pub paint: Vec<(Transform, Color)>,
+    /// The same, for pieces that aren't boxes.
+    pub prisms: Vec<Prism>,
     pub marks: Vec<Mark>,
     pub captions: Vec<Caption>,
 }
@@ -1121,6 +1136,7 @@ pub fn compute(
         entrance: None,
         lamps: None,
         paint: Vec::new(),
+        prisms: Vec::new(),
         marks: Vec::new(),
         captions: Vec::new(),
     }

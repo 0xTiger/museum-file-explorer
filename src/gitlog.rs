@@ -34,7 +34,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use bevy::prelude::*;
 
 use crate::fsread::{EntryKind, FsEntry};
-use crate::layout::{Caption, Door, GLINT_ALPHA, LabelStyle, LampRow, MIN_ROOM_W, Mark, Place, RoomLayout, Wall};
+use crate::layout::{Caption, Door, GLINT_ALPHA, LabelStyle, LampRow, MIN_ROOM_W, Mark, Place, Prism, RoomLayout, Wall};
 
 /// Name of the hall, as the last part of its path. A repository with a
 /// real entry of that name in its root gets no hall (see [`door`]).
@@ -71,6 +71,8 @@ const NODE: f32 = 0.34;
 const SIDE: f32 = 1.6;
 /// How far along a row a path that changes column runs at a slant.
 const BEND: f32 = 0.6;
+/// Height of the label over a commit that branches or tags point at.
+const REF_H: f32 = 0.4;
 /// Half the floor (x, z) around a commit that counts as looking at it, and
 /// how high above the floor that reaches.
 const NODE_REACH: f32 = 0.3;
@@ -418,6 +420,63 @@ fn is_main(refs: &str) -> bool {
     })
 }
 
+/// The pieces of a path [`LINE_W`] wide through `points` (x, z; each further
+/// from the entrance, at a lower z, than the one before), each as its four
+/// corners: those at its first point, then those at its second. Where two
+/// pieces meet at a bend both are cut along the line that halves the angle
+/// (a mitre), so they share those corners and neither sticks out past the
+/// other; the path's own ends are square, half its width beyond the point.
+/// Only what lies between z = `near` and z = `far` is kept: where a
+/// neighbouring gallery begins, which draws the rest.
+fn strip(points: &[Vec2], near: f32, far: f32) -> Vec<[Vec2; 4]> {
+    let half = LINE_W / 2.0;
+    let dirs: Vec<Vec2> = points.windows(2).map(|w| (w[1] - w[0]).normalize_or_zero()).collect();
+    let left = |d: Vec2| Vec2::new(-d.y, d.x);
+    // From point `i` to the path's left edge there, and how far the path
+    // runs on beyond the point (at its ends).
+    let edge = |i: usize| -> (Vec2, Vec2) {
+        let before = i.checked_sub(1).map(|j| dirs[j]);
+        let after = dirs.get(i).copied();
+        match (before, after) {
+            (Some(d0), Some(d1)) => {
+                let (n0, n1) = (left(d0), left(d1));
+                ((n0 + n1) * half / (1.0 + n0.dot(n1)).max(0.1), Vec2::ZERO)
+            }
+            (None, Some(d)) => (left(d) * half, -d * half),
+            (Some(d), None) => (left(d) * half, d * half),
+            (None, None) => (Vec2::ZERO, Vec2::ZERO),
+        }
+    };
+    // The point of the edge from `p` to `q` at z, or the nearest it has.
+    let cut = |p: Vec2, q: Vec2, z: f32| {
+        let dz = q.y - p.y;
+        if dz.abs() < 1e-6 { p } else { p + (q - p) * ((z - p.y) / dz).clamp(0.0, 1.0) }
+    };
+    let mut pieces = Vec::new();
+    for i in 0..dirs.len() {
+        let (a, b) = (points[i], points[i + 1]);
+        if dirs[i] == Vec2::ZERO || a.y <= far || b.y >= near {
+            continue;
+        }
+        let ((ea, ca), (eb, cb)) = (edge(i), edge(i + 1));
+        let (a, b) = (a + ca, b + cb);
+        // Its left edge runs from the first of these to the last, its
+        // right edge from the second to the third.
+        let c = [a + ea, a - ea, b - eb, b + eb];
+        let clip = |p: Vec2, q: Vec2| {
+            if p.y > near {
+                cut(p, q, near)
+            } else if p.y < far {
+                cut(p, q, far)
+            } else {
+                p
+            }
+        };
+        pieces.push([clip(c[0], c[3]), clip(c[1], c[2]), clip(c[2], c[1]), clip(c[3], c[0])]);
+    }
+    pieces
+}
+
 /// The commits of gallery `gallery` of a hall: from the first of these
 /// indices up to (not including) the second, as far as there are any.
 fn span(gallery: usize) -> (usize, usize) {
@@ -544,6 +603,7 @@ pub fn layout(path: &Path) -> RoomLayout {
         entrance: None,
         lamps: None,
         paint: Vec::new(),
+        prisms: Vec::new(),
         marks: Vec::new(),
         captions: Vec::new(),
     };
@@ -626,35 +686,16 @@ pub fn layout(path: &Path) -> RoomLayout {
             color,
         ));
     };
-    // A line from `a` to `b` (x, z; `b` the further from the entrance),
-    // with square caps. A path that crosses into a neighbouring gallery is
-    // cut off where the two meet; the neighbour draws the rest.
+    // A path through `points` (x, z; each further from the entrance than
+    // the one before), in a neighbouring gallery too: each draws its part.
     let near = if prev.is_some() { 0.0 } else { f32::INFINITY };
     let far = if next.is_some() { -depth } else { f32::NEG_INFINITY };
-    let line = |paint: &mut Vec<_>, a: Vec2, b: Vec2, color: usize| {
-        if a.y <= far || b.y >= near {
-            return;
-        }
-        let (cut_a, cut_b) = (a.y > near, b.y < far);
-        let at = |z: f32| a + (b - a) * ((z - a.y) / (b.y - a.y));
-        let (a, b) = (if cut_a { at(near) } else { a }, if cut_b { at(far) } else { b });
-        let d = b - a;
-        if d.length() < 1e-6 {
-            return;
-        }
-        let dir = d.normalize();
-        let a = a - dir * if cut_a { 0.0 } else { LINE_W / 2.0 };
-        let b = b + dir * if cut_b { 0.0 } else { LINE_W / 2.0 };
-        let rot = if d.x.abs() < 1e-5 { Quat::IDENTITY } else { Quat::from_rotation_y(d.x.atan2(d.y)) };
-        let mid = (a + b) / 2.0;
+    let mut prisms = Vec::new();
+    let mut line = |points: &[Vec2], color: usize| {
         // Each colour at its own height: crossing paths never share a face.
         let top = 0.02 + 0.002 * (color % LANE_COLORS.len()) as f32;
-        paint.push((
-            Transform::from_xyz(mid.x, top / 2.0, mid.y)
-                .with_rotation(rot)
-                .with_scale(Vec3::new(LINE_W, top, (b - a).length())),
-            LANE_COLORS[color % LANE_COLORS.len()],
-        ));
+        let color = LANE_COLORS[color % LANE_COLORS.len()];
+        prisms.extend(strip(points, near, far).into_iter().map(|corners| Prism { corners, top, color }));
     };
 
     // A dark runner under it all, like the terminal the graph comes from,
@@ -671,22 +712,14 @@ pub fn layout(path: &Path) -> RoomLayout {
         let (a, b) = (Vec2::new(lane_x(s.from), row_z(s.row)), Vec2::new(lane_x(s.to), row_z(s.row + 1)));
         let bend = if s.from == s.to { Bend::Straight } else { s.bend };
         match bend {
-            Bend::Straight => line(&mut paint, a, b, s.color),
-            Bend::Start => {
-                let corner = Vec2::new(b.x, a.y - BEND * ROW);
-                line(&mut paint, a, corner, s.color);
-                line(&mut paint, corner, b, s.color);
-            }
-            Bend::End => {
-                let corner = Vec2::new(a.x, b.y + BEND * ROW);
-                line(&mut paint, a, corner, s.color);
-                line(&mut paint, corner, b, s.color);
-            }
+            Bend::Straight => line(&[a, b], s.color),
+            Bend::Start => line(&[a, Vec2::new(b.x, a.y - BEND * ROW), b], s.color),
+            Bend::End => line(&[a, Vec2::new(a.x, b.y + BEND * ROW), b], s.color),
         }
     }
     for &(from, to, color) in &part.tails {
         let z = row_z(end - 1);
-        line(&mut paint, Vec2::new(lane_x(from), z), Vec2::new(lane_x(to), z - BEND * ROW), color);
+        line(&[Vec2::new(lane_x(from), z), Vec2::new(lane_x(to), z - BEND * ROW)], color);
     }
 
     for (i, (c, &(col, color))) in commits.iter().zip(nodes).enumerate() {
@@ -711,6 +744,15 @@ pub fn layout(path: &Path) -> RoomLayout {
                     if glints && size == NODE { tint.with_alpha(GLINT_ALPHA) } else { tint },
                 ));
             }
+        }
+
+        // Over a star, what makes it one: each branch and tag on a line.
+        if marked {
+            l.captions.push(Caption {
+                pos: Vec3::new(x, REF_H, z),
+                text: c.refs.replace(", ", "\n"),
+                style: LabelStyle::Ref,
+            });
         }
 
         let mut info = format!("{} {}\n{}  {}", c.short, c.subject, c.author, c.date);
@@ -751,6 +793,7 @@ pub fn layout(path: &Path) -> RoomLayout {
     }
 
     l.paint = paint;
+    l.prisms = prisms;
     l
 }
 
@@ -845,6 +888,35 @@ mod tests {
         for refs in ["", "tag: main", "HEAD -> maintenance", "origin/HEAD", "main-2, tag: master"] {
             assert!(!is_main(refs), "{refs}");
         }
+    }
+
+    /// The two pieces of a bent path share the corners where they meet,
+    /// keep their width, and stay within the edges of the straight one.
+    #[test]
+    fn paths_are_mitred_at_bends() {
+        let (inf, half) = (f32::INFINITY, LINE_W / 2.0);
+        let points = [Vec2::new(0.0, 0.0), Vec2::new(1.4, -0.6), Vec2::new(1.4, -1.0)];
+        let pieces = strip(&points, inf, -inf);
+        assert_eq!(pieces.len(), 2);
+        let (slant, straight) = (pieces[0], pieces[1]);
+        assert!(slant[3].distance(straight[0]) < 1e-5 && slant[2].distance(straight[1]) < 1e-5);
+        // The slanted piece is as wide as the path, measured across it.
+        let d = (points[1] - points[0]).normalize();
+        for (l, r) in [(slant[0], slant[1]), (slant[3], slant[2])] {
+            assert!(((l - r).perp_dot(d).abs() - LINE_W).abs() < 1e-5);
+        }
+        for p in slant.into_iter().chain(straight) {
+            assert!(p.x <= 1.4 + half + 1e-5, "{p} sticks out");
+        }
+        // Its far end is square, half the width beyond the last point.
+        assert!((straight[2].y - (-1.0 - half)).abs() < 1e-5 && (straight[3].y - straight[2].y).abs() < 1e-5);
+
+        // Cut where the next gallery begins, each part ends on that line.
+        let (here, there) = (strip(&points, inf, -0.5), strip(&points, -0.5, -inf));
+        assert_eq!((here.len(), there.len()), (1, 2));
+        assert!(here[0][2].y == -0.5 && here[0][3].y == -0.5);
+        assert!(there[0][0].y == -0.5 && there[0][1].y == -0.5);
+        assert!(here[0][2].distance(there[0][1]) < 1e-5 && here[0][3].distance(there[0][0]) < 1e-5);
     }
 
     /// A gallery's path gives its repository and its place in the chain,

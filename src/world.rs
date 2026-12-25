@@ -1752,9 +1752,11 @@ fn spawn_room(
         }
     }
 
-    let mut spawn_meshes = |mut groups: Groups, arches: Vec<(Arch, Mat)>, slot: u32| {
-        // Arches go into the mesh of their material's boxes.
-        for (_, mat) in &arches {
+    let mut spawn_meshes = |mut groups: Groups, arches: Vec<(Arch, Mat)>, prisms: &[Prism], slot: u32| {
+        // Arches go into the mesh of their material's boxes, prisms into
+        // that of the painted ones.
+        let prism_mat = (!prisms.is_empty()).then_some(&assets.book);
+        for mat in arches.iter().map(|(_, mat)| mat).chain(prism_mat) {
             if !groups.iter().any(|(m, _)| m == mat) {
                 groups.push((mat.clone(), Vec::new()));
             }
@@ -1770,6 +1772,11 @@ fn spawn_room(
                     for (arch, _) in arches.iter().filter(|(_, m)| *m == mat) {
                         buf.push_arch(arch, [1.0; 4]);
                     }
+                    if mat == assets.book {
+                        for prism in prisms {
+                            buf.push_prism(prism);
+                        }
+                    }
                     p.spawn((
                         Mesh3d(mesh_assets.add(buf.finish())),
                         MeshMaterial3d(mat),
@@ -1779,8 +1786,8 @@ fn spawn_room(
             })
             .id()
     };
-    let meshes = spawn_meshes(groups, arches, room_slot);
-    let corridor = spawn_meshes(group_by_material(corridor), corridor_arches, corridor_slot);
+    let meshes = spawn_meshes(groups, arches, &l.prisms, room_slot);
+    let corridor = spawn_meshes(group_by_material(corridor), corridor_arches, &[], corridor_slot);
     // The moving parts of the fire, each an entity of its own (see
     // `animate_fires`).
     commands.entity(meshes).with_children(|p| {
@@ -1885,6 +1892,14 @@ fn spawn_room(
             LabelStyle::Month => (
                 14.0,
                 Color::srgb(1.0, 0.85, 0.4),
+                Color::srgba(0.0, 0.0, 0.0, 0.65),
+                None,
+                LABEL_RANGE,
+            ),
+            // The gold of the stars they name.
+            LabelStyle::Ref => (
+                12.0,
+                Color::srgb(1.0, 0.82, 0.3),
                 Color::srgba(0.0, 0.0, 0.0, 0.65),
                 None,
                 LABEL_RANGE,
@@ -2025,6 +2040,38 @@ impl MeshBuf {
                 self.uvs.push((offset + Vec2::new(a + 1.0, 1.0 - b) / 2.0 * size).to_array());
             }
             self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+    }
+
+    /// Adds the top and the sides of a prism standing on the floor.
+    fn push_prism(&mut self, prism: &Prism) {
+        let mut c = prism.corners;
+        // Counter-clockwise seen from above, whichever way they were given.
+        let (d1, d2) = (c[1] - c[0], c[2] - c[0]);
+        if d1.y * d2.x - d1.x * d2.y < 0.0 {
+            c.reverse();
+        }
+        let color = prism.color.to_linear().to_f32_array();
+        let at = |p: Vec2, y: f32| Vec3::new(p.x, y, p.y);
+        let mut face = |corners: [Vec3; 4], normal: Vec3| {
+            let base = self.positions.len() as u32;
+            let offset = uv_offset(corners[0]);
+            for corner in corners {
+                self.positions.push(corner.to_array());
+                self.normals.push(normal.to_array());
+                self.colors.push(color);
+                self.uvs.push(offset.to_array());
+            }
+            self.indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        };
+        face(c.map(|p| at(p, prism.top)), Vec3::Y);
+        for i in 0..4 {
+            let (p, q) = (c[i], c[(i + 1) % 4]);
+            let e = (q - p).normalize_or_zero();
+            face(
+                [at(p, 0.0), at(q, 0.0), at(q, prism.top), at(p, prism.top)],
+                Vec3::new(-e.y, 0.0, e.x),
+            );
         }
     }
 
