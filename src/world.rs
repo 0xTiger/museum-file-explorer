@@ -2508,41 +2508,65 @@ const OPEN_BOOK_HALF: Vec2 = Vec2::new(0.31, 0.21);
 /// How far each half of the open book tilts up from the spine, in radians.
 const OPEN_BOOK_TILT: f32 = 0.16;
 
+/// How far the plinth's top (and the book on it) slopes down towards the
+/// entrance, in radians.
+const PLINTH_TILT: f32 = 20.0 * std::f32::consts::PI / 180.0;
+
 /// The box around the open book on the plinth at `pos` (room space): what
 /// the player looks at to read it.
 fn open_book_box(pos: Vec3) -> (Vec3, Vec3) {
-    let half = Vec3::new(OPEN_BOOK_HALF.x, 0.0, OPEN_BOOK_HALF.y);
+    let half = Vec3::new(OPEN_BOOK_HALF.x, OPEN_BOOK_HALF.y * PLINTH_TILT.sin(), OPEN_BOOK_HALF.y);
     (pos + Vec3::Y * PLINTH_H - half, pos + Vec3::Y * (PLINTH_H + 0.12) + half)
 }
 
 /// A stone plinth with the room's README lying open on it, its spine along
-/// z so that it reads the right way up coming from the entrance: two halves
-/// tilted up from the spine, each a cover board with a block of pages on it
-/// and lines of writing on the top page.
+/// z so that it reads the right way up coming from the entrance, which the
+/// plinth's top slopes down towards: two halves tilted up from the spine,
+/// each a cover board with a block of pages on it and lines of writing on
+/// the top page.
 fn build_lectern(b: &mut Builder, assets: &Assets3d, readme: &Readme) {
     let p = readme.pos;
     let (stone, paper, leather, ink) = (&assets.stone, &assets.paper, &assets.leather, &assets.soot);
 
-    // Plinth: a base, a shaft and a top slab.
+    // Plinth: a base and a shaft, upright, and a sloping top. The top's
+    // pieces are given in its own frame: the middle of its upper face is the
+    // origin (at the plinth's nominal height), y is square to that face.
     let slab = |b: &mut Builder, hx: f32, hz: f32, y0: f32, y1: f32| {
         b.block(p + Vec3::new(-hx, y0, -hz), p + Vec3::new(hx, y1, hz), stone, false);
     };
+    let top = p + Vec3::Y * PLINTH_H;
+    let tilt = Quat::from_rotation_x(PLINTH_TILT);
+    let tilted = |b: &mut Builder, min: Vec3, max: Vec3| {
+        b.meshes.push((
+            Transform::from_translation(top + tilt * ((min + max) / 2.0))
+                .with_rotation(tilt)
+                .with_scale(max - min),
+            stone.clone(),
+        ));
+    };
     slab(b, PLINTH_HALF.x - 0.03, PLINTH_HALF.y - 0.03, 0.0, 0.14);
-    slab(b, PLINTH_HALF.x - 0.13, PLINTH_HALF.y - 0.11, 0.14, PLINTH_H - 0.08);
-    slab(b, PLINTH_HALF.x, PLINTH_HALF.y, PLINTH_H - 0.08, PLINTH_H);
+    // The shaft stops short of the top's low edge; a neck, sunk into it and
+    // sloping with the top, fills the wedge between them.
+    slab(b, PLINTH_HALF.x - 0.13, PLINTH_HALF.y - 0.11, 0.14, PLINTH_H - 0.17);
+    tilted(b, Vec3::new(-(PLINTH_HALF.x - 0.15), -0.24, -0.13), Vec3::new(PLINTH_HALF.x - 0.15, -0.08, 0.13));
+    tilted(b, Vec3::new(-PLINTH_HALF.x, -0.08, -PLINTH_HALF.y), Vec3::new(PLINTH_HALF.x, 0.0, PLINTH_HALF.y));
+    // A ledge below the book, to keep it from sliding off.
+    let ledge = OPEN_BOOK_HALF.y + 0.005;
+    tilted(b, Vec3::new(-OPEN_BOOK_HALF.x, 0.0, ledge), Vec3::new(OPEN_BOOK_HALF.x, 0.03, ledge + 0.03));
     let half = Vec3::new(PLINTH_HALF.x, 0.0, PLINTH_HALF.y);
-    b.solids.push(b.place.aabb(p - half, p + half + Vec3::Y * PLINTH_H));
+    let rise = PLINTH_HALF.y * PLINTH_TILT.sin();
+    b.solids.push(b.place.aabb(p - half, p + half + Vec3::Y * (PLINTH_H + rise)));
 
     // The book. Pieces of each half are given in the half's own frame: x
     // outwards from the spine, y up from the cover's underside.
-    let spine = p + Vec3::Y * (PLINTH_H + 0.002);
+    let spine = top + tilt * (Vec3::Y * 0.002);
     let (cover_w, cover_t, cover_l) = (OPEN_BOOK_HALF.x - 0.01, 0.012, 2.0 * OPEN_BOOK_HALF.y - 0.02);
     let (page_w, page_t, page_l) = (cover_w - 0.025, 0.034, cover_l - 0.03);
     // Lines of writing: this far apart, the first this far from the top.
     let (pitch, margin) = (0.028, 0.035);
     let lines = ((page_l - 2.0 * margin) / pitch) as usize + 1;
     for (side, salt) in [(-1.0f32, 3u64), (1.0, 4)] {
-        let rot = Quat::from_rotation_z(side * OPEN_BOOK_TILT);
+        let rot = tilt * Quat::from_rotation_z(side * OPEN_BOOK_TILT);
         let mut piece = |x0: f32, x1: f32, y0: f32, y1: f32, z: f32, len: f32, mat: &Mat| {
             let centre = Vec3::new(side * (x0 + x1) / 2.0, (y0 + y1) / 2.0, z);
             b.meshes.push((
