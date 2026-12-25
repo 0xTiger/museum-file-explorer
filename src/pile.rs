@@ -19,7 +19,7 @@ use bevy::prelude::*;
 
 use crate::fsread::EntryKind;
 use crate::gitlog::{self, Stats};
-use crate::layout::{Face, GLINT_ALPHA, Mark, Pile, RoomLayout, hash01};
+use crate::layout::{Face, Mark, Pile, RoomLayout, hash01};
 
 /// Edge of a cube, and of a cell of the grid.
 pub const CUBE: f32 = 0.4;
@@ -151,12 +151,10 @@ impl Heap {
                 continue;
             }
             // Coloured by the kind of commit, no two cubes quite alike in
-            // shade, so they can be told apart. The tip of the main branch
-            // glints.
+            // shade, so they can be told apart.
             let shade = 1.0 + 0.14 * (hash01(&commit.short, 5) - 0.5);
             let [r, g, b] = kind_color(&commit.subject).map(|c| (c * shade).min(1.0));
             let color = Color::srgb(r, g, b);
-            let color = if gitlog::is_main(&commit.refs) { color.with_alpha(GLINT_ALPHA) } else { color };
             let min = corner(*cell);
             let middle = min + Vec3::splat(CUBE / 2.0);
             for (normal, u, v) in open {

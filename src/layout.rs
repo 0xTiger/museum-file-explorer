@@ -643,8 +643,7 @@ pub struct Prism {
 }
 
 /// A flat, coloured, four-cornered face that is only looked at: a side of
-/// a cube in the pile of commits that isn't up against another cube. An
-/// alpha of [`GLINT_ALPHA`] makes it glint, as in [`RoomLayout::paint`].
+/// a cube in the pile of commits that isn't up against another cube.
 pub struct Face {
     /// Its corners (local), in order round it.
     pub corners: [Vec3; 4],

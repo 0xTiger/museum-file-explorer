@@ -338,7 +338,8 @@ impl PileCommit {
     }
 }
 
-/// What a repository's room is made from.
+/// What a repository's room is made from: its commits, which are those on
+/// its main branch if it has one (see [`read_stats`]).
 pub struct Stats {
     /// How many commits there are.
     pub count: usize,
@@ -386,13 +387,37 @@ pub fn stats(repo: &Path) -> Known<Arc<Stats>> {
     Known::Pending
 }
 
+/// The branches that count as a repository's main one, the likeliest
+/// first: `main` or `master`, here or as `origin` has it.
+const MAIN_REFS: [&str; 4] =
+    ["refs/heads/main", "refs/heads/master", "refs/remotes/origin/main", "refs/remotes/origin/master"];
+
+/// Which of `refs` (those of [`MAIN_REFS`] that the repository has) is its
+/// main branch: the one checked out (`head`) if it is among them, else the
+/// likeliest. `None` if it has none of them.
+fn main_ref<'a>(refs: &[&'a str], head: Option<&str>) -> Option<&'a str> {
+    let checked_out = refs.iter().find(|r| Some(**r) == head);
+    let likeliest = MAIN_REFS.iter().find_map(|m| refs.iter().find(|r| *r == m));
+    checked_out.or(likeliest).copied()
+}
+
+/// Reads a repository's [`Stats`]: of the commits on its main branch, as
+/// the count of commits and the contributors of a repository are usually
+/// given, or of all its commits if it has no branch of that name. (The
+/// history hall shows all commits either way.)
 fn read_stats(repo: &Path) -> Option<Stats> {
-    let count = git(repo, &["rev-list", "--all", "--count"])?.trim().parse().ok()?;
+    let mut list = vec!["for-each-ref", "--format=%(refname)"];
+    list.extend(MAIN_REFS);
+    let refs = git(repo, &list).unwrap_or_default();
+    let refs: Vec<&str> = refs.lines().map(str::trim).collect();
+    let head = git(repo, &["symbolic-ref", "--quiet", "HEAD"]);
+    let which = main_ref(&refs, head.as_deref().map(str::trim)).unwrap_or("--all");
+    let count = git(repo, &["rev-list", "--count", which])?.trim().parse().ok()?;
     let out = git(
         repo,
         &[
             "log",
-            "--all",
+            which,
             &format!("--max-count={PILE_MAX}"),
             "--no-show-signature",
             "--no-color",
@@ -619,7 +644,7 @@ pub fn door(dir: &Path) -> Option<FsEntry> {
 /// Whether a branch named `master` or `main`, here or on a remote, is among
 /// `refs`: a commit's decorations as `git log`'s `%D` lists them
 /// (`HEAD -> main, origin/main, tag: v1`).
-pub fn is_main(refs: &str) -> bool {
+fn is_main(refs: &str) -> bool {
     refs.split(", ").any(|r| {
         let r = r.strip_prefix("HEAD -> ").unwrap_or(r);
         !r.starts_with("tag: ") && matches!(r.rsplit('/').next(), Some("master" | "main"))
@@ -1061,6 +1086,19 @@ mod tests {
         assert_eq!(g.tails().len(), 1);
         // The merge's second parent gets a colour of its own.
         assert_ne!(g.nodes[0].1, g.nodes[3].1);
+    }
+
+    #[test]
+    fn the_main_branch_is_found() {
+        let (main, master) = ("refs/heads/main", "refs/heads/master");
+        let (remote_main, remote_master) = ("refs/remotes/origin/main", "refs/remotes/origin/master");
+        assert_eq!(main_ref(&[], Some("refs/heads/dev")), None);
+        assert_eq!(main_ref(&[master], Some("refs/heads/dev")), Some(master));
+        assert_eq!(main_ref(&[master, remote_main], None), Some(master));
+        assert_eq!(main_ref(&[remote_master, remote_main], Some("refs/heads/dev")), Some(remote_main));
+        // With both, the one checked out, or `main`.
+        assert_eq!(main_ref(&[master, main], Some(master)), Some(master));
+        assert_eq!(main_ref(&[master, main], Some("refs/heads/dev")), Some(main));
     }
 
     #[test]
