@@ -220,6 +220,7 @@ fn move_step(
 fn hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     mut explorer: ResMut<Explorer>,
+    mut config: ResMut<crate::config::Config>,
     mut preview: ResMut<Preview>,
     mut player: Single<(&mut Transform, &mut Player)>,
 ) {
@@ -249,6 +250,8 @@ fn hotkeys(
 
     if keys.just_pressed(KeyCode::KeyJ) {
         explorer.show_hidden = !explorer.show_hidden;
+        // Kept for the next time (see `config.rs`).
+        config.set_show_hidden(explorer.show_hidden);
         explorer.reload();
     }
 

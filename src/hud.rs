@@ -5,6 +5,7 @@ use bevy::prelude::*;
 use bevy::text::LineHeight;
 
 use crate::audioview::{self, AudioPreview};
+use crate::config::Config;
 use crate::fsread::{self, EntryKind};
 use crate::gitlog;
 use crate::imageview::ImagePreview;
@@ -32,6 +33,7 @@ impl Plugin for HudPlugin {
                 update_preview_wave,
                 scroll_preview,
                 toggle_help,
+                update_config_text,
             )
                 .in_set(HudSystems)
                 .after(crate::player::PlayerSystems)
@@ -66,6 +68,9 @@ struct PreviewPlayhead;
 struct PreviewScroll;
 #[derive(Component)]
 struct HelpPanel;
+/// In the help: where the config file is, and what it says.
+#[derive(Component)]
+struct ConfigText;
 
 const CONTROLS: &[&str] = &[
     "Click: capture mouse",
@@ -134,7 +139,8 @@ fn setup_hud(mut commands: Commands) {
             GlobalZIndex(10),
         ));
 
-    // Controls help, centred; toggled with H.
+    // Help, centred; toggled with H: the controls, and the config file
+    // beside them.
     commands
         .spawn((
             HelpPanel,
@@ -150,26 +156,47 @@ fn setup_hud(mut commands: Commands) {
             GlobalZIndex(30),
         ))
         .with_children(|p| {
-            p.spawn((
-                Node {
-                    flex_direction: FlexDirection::Column,
-                    row_gap: Val::Px(10.0),
-                    padding: UiRect::all(Val::Px(20.0)),
-                    ..default()
-                },
-                BackgroundColor(Color::srgba(0.02, 0.03, 0.06, 0.9)),
-            ))
-            .with_children(|p| {
-                p.spawn((
-                    Text::new("Controls"),
+            // Side by side, each as tall as the taller.
+            let mut row = p.spawn(Node {
+                column_gap: Val::Px(20.0),
+                max_width: Val::Percent(90.0),
+                ..default()
+            });
+            row.with_children(|p| {
+            let section = || {
+                (
+                    Node {
+                        flex_direction: FlexDirection::Column,
+                        row_gap: Val::Px(10.0),
+                        padding: UiRect::all(Val::Px(20.0)),
+                        ..default()
+                    },
+                    BackgroundColor(Color::srgba(0.02, 0.03, 0.06, 0.9)),
+                )
+            };
+            let heading = |title: &str| {
+                (
+                    Text::new(title),
                     TextFont::from_font_size(22.0),
                     TextColor(Color::srgb(1.0, 0.85, 0.4)),
-                ));
-                p.spawn((
-                    Text::new(CONTROLS.join("\n")),
+                )
+            };
+            let body = |text: String| {
+                (
+                    Text::new(text),
                     TextFont::from_font_size(17.0),
                     TextColor(Color::srgb(0.85, 0.88, 0.92)),
-                ));
+                )
+            };
+            p.spawn(section()).with_children(|p| {
+                p.spawn(heading("Controls"));
+                p.spawn(body(CONTROLS.join("\n")));
+            });
+            p.spawn(section()).with_children(|p| {
+                p.spawn(heading("Config"));
+                // Filled in by `update_config_text`.
+                p.spawn((ConfigText, body(String::new())));
+            });
             });
         });
 
@@ -814,4 +841,24 @@ fn toggle_help(
             _ => Visibility::Hidden,
         };
     }
+}
+
+/// Shows the config file in the help: its path and its contents.
+fn update_config_text(config: Res<Config>, mut text: Single<&mut Text, With<ConfigText>>) {
+    if !config.is_changed() {
+        return;
+    }
+    let mut lines = match &config.path {
+        Some(path) => path.display().to_string(),
+        None => "(no config folder found: settings are not saved)".into(),
+    };
+    if config.path.is_some() && !config.saved {
+        lines += "\n(not written yet; these are the defaults)";
+    }
+    if let Some(err) = &config.error {
+        lines += &format!("\n({err})");
+    }
+    lines += "\n\n";
+    lines += config.contents.trim_end();
+    text.0 = lines;
 }

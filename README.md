@@ -48,6 +48,6 @@ cargo install --git https://github.com/0xTiger/museum-file-explorer
 museum-file-explorer [DIRECTORY]
 ```
 
-Starts in `DIRECTORY`, or the current directory if none is given. It is read-only: nothing on disk is ever changed.
+Starts in `DIRECTORY`, or the current directory if none is given. It is read-only: nothing on disk is ever changed, except its own config file.
 
 Click to capture the mouse, then walk with `WASD` through doorways to enter folders and press `E` to read a book. Press `H` for the full list of controls.

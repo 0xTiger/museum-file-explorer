@@ -38,6 +38,9 @@ image = { version = "0.25", default-features = false, features = [
     "png", "jpeg", "gif", "webp", "bmp", "tiff", "ico", "tga", "qoi", "pnm",
 ] }
 
+# The config file. Same version Bevy already depends on.
+toml = { version = "1.2", default-features = false, features = ["std", "parse", "display"] }
+
 # Markdown parsing for book previews; the HUD lays the result out.
 pulldown-cmark = { version = "0.13.6", default-features = false }
 
