@@ -220,13 +220,16 @@ pub fn is_notice(text: &str) -> bool {
 /// Files in `/proc` whose preview is kept up to date while it is open.
 const LIVE_PROC: &[&str] = &["uptime", "loadavg", "meminfo", "stat", "interrupts"];
 
+/// The same in a process's folder, `/proc/<pid>`.
+const LIVE_PROCESS: &[&str] = &["status", "stat", "statm", "io", "sched", "schedstat"];
+
 /// Whether a file's preview should be re-read while it is open.
 pub fn is_live(path: &Path) -> bool {
-    path.parent() == Some(Path::new("/proc"))
-        && path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| LIVE_PROC.contains(&n))
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return false;
+    };
+    (dir == Path::new("/proc") && LIVE_PROC.contains(&name))
+        || (crate::procfs::pid_at(dir).is_some() && LIVE_PROCESS.contains(&name))
 }
 
 /// Where a symlink points, as written in the link.

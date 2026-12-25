@@ -72,6 +72,18 @@ const GLINT_GAP: f32 = 4.0;
 const GLINT_SPEED: f32 = 1.6;
 const GLINT_COLOR: vec3<f32> = vec3(2.2, 2.0, 1.5);
 
+// Vertex alphas of the boxes that glow in their own colour (they are
+// opaque all the same): steadily, blinking, or flickering like a failing
+// lamp. The status lamps and gauges of the engine room. Must match
+// `GLOW_ALPHA`, `BLINK_ALPHA` and `FLICKER_ALPHA` in world/engine.rs.
+const GLOW_ALPHA: f32 = 0.3;
+const BLINK_ALPHA: f32 = 0.2;
+const FLICKER_ALPHA: f32 = 0.1;
+// How much brighter than its colour such a box is.
+const GLOW_GAIN: f32 = 3.0;
+// Blinks per second (on and off again) of those that blink.
+const BLINK_RATE: f32 = 1.5;
+
 // How bright the glint is at `p` right now, from 0 to 1.
 fn glint(p: vec3<f32>) -> f32 {
     let along = (p.x + p.z) * 0.70710678 + globals.time * GLINT_SPEED;
@@ -254,7 +266,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     // Only vertex colours give an opaque material this alpha.
-    let glints = abs(pbr_input.material.base_color.a - GLINT_ALPHA) < 0.02;
+    let tag = pbr_input.material.base_color.a;
+    let glints = abs(tag - GLINT_ALPHA) < 0.02;
+    // How brightly it glows right now, if it is one of those that do.
+    var glow = 0.0;
+    if abs(tag - GLOW_ALPHA) < 0.02 {
+        glow = 1.0;
+    } else if abs(tag - BLINK_ALPHA) < 0.02 {
+        glow = mix(0.06, 1.0, step(0.0, sin(globals.time * BLINK_RATE * 2.0 * PI)));
+    } else if abs(tag - FLICKER_ALPHA) < 0.02 {
+        glow = mix(0.1, 1.0, blink_on(pbr_input.world_position.xyz * 7.0));
+    }
     pbr_input.material.base_color = alpha_discard(
         pbr_input.material.flags,
         pbr_input.material.alpha_cutoff,
@@ -281,6 +303,9 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         out.color.rgb + view.exposure * pbr_input.material.base_color.rgb / PI * light,
         out.color.a,
     );
+    if glow > 0.0 {
+        out.color = vec4(out.color.rgb + pbr_input.material.base_color.rgb * (GLOW_GAIN * glow), out.color.a);
+    }
     if glints {
         out.color = vec4(out.color.rgb + GLINT_COLOR * glint(pbr_input.world_position.xyz), out.color.a);
     }

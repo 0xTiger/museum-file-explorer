@@ -38,6 +38,10 @@
 //! are in view. The spotlights on a repository's pile of commits cast
 //! shadows all the same: from shadow maps drawn once, when the room is
 //! built (see `shadow.rs`), which the shader looks things up in.
+//!
+//! A room is built once and stays as it is, with one exception: the
+//! machines of the engine room, which follow the processes they stand for
+//! (see `engine.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -58,6 +62,7 @@ use crate::layout::{self, *};
 use crate::pcb;
 use crate::player::{EYE_HEIGHT, Player};
 
+mod engine;
 mod rotunda;
 mod shadow;
 
@@ -96,6 +101,8 @@ const ARCH_R: f32 = DOOR_W / 2.0;
 const ARCH_FACETS: usize = 12;
 /// Labels further away than this are hidden.
 const LABEL_RANGE: f32 = 16.0;
+/// The same for the names on the engine room's racks.
+const PLATE_RANGE: f32 = 5.0;
 /// Most edges of a window outline passed to the shader; longer outlines
 /// lose their shortest edges, which only makes the window larger.
 const MAX_EDGES: usize = 11;
@@ -180,7 +187,9 @@ impl Plugin for WorldPlugin {
             .add_systems(
                 Update,
                 (
-                    (detect_current, refresh_known, stream_rooms, cull_rooms).chain(),
+                    // The engine rooms before any room is despawned, so that what
+                    // they ask for is done to rooms that are still there.
+                    (detect_current, refresh_known, engine::run_engines, stream_rooms, cull_rooms).chain(),
                     cycle_random_hues,
                     animate_fires,
                 )
@@ -441,6 +450,13 @@ impl Explorer {
         l
     }
 
+    /// Lays the room at `path` out afresh, and rebuilds all geometry in
+    /// place: the rooms beyond it may not be where they were.
+    fn relayout(&mut self, path: &Path) {
+        self.layouts.remove(path);
+        self.despawn_all = true;
+    }
+
     pub fn cached_layout(&self, path: &Path) -> Option<&Arc<RoomLayout>> {
         self.layouts.get(path)
     }
@@ -523,6 +539,9 @@ pub enum InteractKind {
     /// A commit's mark on the floor of a git history hall; its entry's name is what
     /// the HUD says about it, its path what `gitlog::show` reads it by.
     Commit,
+    /// A unit of a rack in the engine room: its entry's name is the
+    /// process's, its path the process's folder in `/proc`.
+    Process,
 }
 
 /// A screen-space label that follows a point in the world.
@@ -1659,6 +1678,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     if let Some(readme) = &l.readme {
         build_lectern(&mut b, assets, readme);
     }
+    engine::bases(&mut b, assets, l);
     // Galleries around the open centre on the upper floors.
     // Railings along the edges of the open centre.
     let a = l.atrium_half();
@@ -1912,6 +1932,7 @@ fn spawn_room(
         smoke,
         ..
     } = b;
+    let own_solids = solids.len();
     let root = commands
         .spawn((
             RoomGeom(l.path.clone()),
@@ -2027,6 +2048,9 @@ fn spawn_room(
     };
     let meshes = spawn_meshes(groups, (arches, quads), (&l.prisms, &l.faces), room_slot, true);
     let corridor = spawn_meshes(group_by_material(corridor), (corridor_arches, Vec::new()), (&[], &[]), corridor_slot, false);
+    if !l.bays.is_empty() {
+        engine::spawn(commands, assets, mesh_assets, l, place, root, meshes, room_slot, own_solids);
+    }
     // The spotlights' shadow maps, for as many of them as there are layers
     // left: the others shine through everything. Each map on a thread of
     // its own.
@@ -2140,32 +2164,68 @@ fn spawn_room(
     });
 
     for (anchor, text, style) in labels {
-        // Git's own orange for what leads to a repository's history, with
-        // an outline, so it can't be taken for a folder's sign.
-        let git = Color::srgb(0.96, 0.47, 0.26);
-        let (size, color, background, outline, range) = match style {
-            LabelStyle::Plain => (14.0, Color::WHITE, Color::srgba(0.0, 0.0, 0.0, 0.55), None, LABEL_RANGE),
-            LabelStyle::Git => (15.0, git, Color::srgba(0.07, 0.03, 0.02, 0.85), Some(git), LABEL_RANGE),
-            LabelStyle::Month => (
-                14.0,
-                Color::srgb(1.0, 0.85, 0.4),
-                Color::srgba(0.0, 0.0, 0.0, 0.65),
-                None,
-                LABEL_RANGE,
-            ),
-            // The gold of the stars they name.
-            LabelStyle::Ref => (
-                12.0,
-                Color::srgb(1.0, 0.82, 0.3),
-                Color::srgba(0.0, 0.0, 0.0, 0.65),
-                None,
-                LABEL_RANGE,
-            ),
-        };
-        let mut label = commands.spawn((
+        let label = spawn_label(commands, &l.path, anchor, text, style);
+        if style == LabelStyle::Git {
+            commands.entity(label).insert(CommitsLabel {
+                repo: l.path.clone(),
+                shown: None,
+            });
+        }
+    }
+
+    let spawned = Spawned {
+        root,
+        meshes,
+        corridor,
+        lamps,
+        fire,
+        ring,
+        spots,
+        layers: layers.into_iter().flatten().collect(),
+        room_slot,
+        corridor_slot,
+    };
+    (spawned, maps)
+}
+
+/// A floating label of the room at `room`, at `anchor` in world space.
+fn spawn_label(commands: &mut Commands, room: &Path, anchor: Vec3, text: String, style: LabelStyle) -> Entity {
+    // Git's own orange for what leads to a repository's history, with
+    // an outline, so it can't be taken for a folder's sign.
+    let git = Color::srgb(0.96, 0.47, 0.26);
+    let (size, color, background, outline, range) = match style {
+        LabelStyle::Plain => (14.0, Color::WHITE, Color::srgba(0.0, 0.0, 0.0, 0.55), None, LABEL_RANGE),
+        LabelStyle::Git => (15.0, git, Color::srgba(0.07, 0.03, 0.02, 0.85), Some(git), LABEL_RANGE),
+        LabelStyle::Month => (
+            14.0,
+            Color::srgb(1.0, 0.85, 0.4),
+            Color::srgba(0.0, 0.0, 0.0, 0.65),
+            None,
+            LABEL_RANGE,
+        ),
+        // The gold of the stars they name.
+        LabelStyle::Ref => (
+            12.0,
+            Color::srgb(1.0, 0.82, 0.3),
+            Color::srgba(0.0, 0.0, 0.0, 0.65),
+            None,
+            LABEL_RANGE,
+        ),
+        // Brass, and only for whoever stands by the rack: there are
+        // hundreds of them.
+        LabelStyle::Plate => (
+            11.0,
+            Color::srgb(0.95, 0.8, 0.5),
+            Color::srgba(0.0, 0.0, 0.0, 0.6),
+            None,
+            PLATE_RANGE,
+        ),
+    };
+    commands
+        .spawn((
             WorldLabel {
                 anchor,
-                room: l.path.clone(),
+                room: room.to_path_buf(),
                 color,
                 range,
             },
@@ -2187,28 +2247,8 @@ fn spawn_room(
             },
             UiTransform::default(),
             Visibility::Hidden,
-        ));
-        if style == LabelStyle::Git {
-            label.insert(CommitsLabel {
-                repo: l.path.clone(),
-                shown: None,
-            });
-        }
-    }
-
-    let spawned = Spawned {
-        root,
-        meshes,
-        corridor,
-        lamps,
-        fire,
-        ring,
-        spots,
-        layers: layers.into_iter().flatten().collect(),
-        room_slot,
-        corridor_slot,
-    };
-    (spawned, maps)
+        ))
+        .id()
 }
 
 /// Boxes grouped by material, each with a white vertex colour.

@@ -43,6 +43,14 @@
 //!   bookcases stand round the wall, and the rooms behind the doorways
 //!   lead straight out from it, so they (and all beyond them) are turned
 //!   by angles other than quarter turns. See [`round_room`].
+//!
+//! `/proc` (on Linux) is an engine room: the folders of the processes are
+//! not doorways, of which there would be hundreds, but machines in racks
+//! standing in rows down the room where the freestanding bookcases would
+//! be. Only where they can stand ("bays") is laid out here, with some to
+//! spare: which process stands where changes all the time, and is the
+//! business of `world/engine.rs`. A bay holds a rack of up to
+//! [`BAY_LEVELS`] processes of the same name, one above the other.
 
 use std::collections::HashSet;
 use std::f32::consts::FRAC_PI_2;
@@ -54,6 +62,7 @@ use bevy::prelude::*;
 use crate::fsread::{self, EntryKind, FsEntry};
 use crate::gitlog;
 use crate::pile::Heap;
+use crate::procfs;
 
 pub const WALL_T: f32 = 0.3;
 pub const ROOM_H: f32 = 4.2;
@@ -129,6 +138,23 @@ pub const HEARTH_STEP: f32 = 0.2;
 const HEARTH_CUT: f32 = HEARTH_W / 2.0 + 0.3;
 /// Free space kept in front of the fireplace.
 const HEARTH_CLEARANCE: f32 = 1.2;
+
+/// Spacing of an engine room's racks along their rows, and how far a
+/// rack reaches from front to back.
+pub const BAY_PITCH: f32 = 0.7;
+pub const BAY_DEPTH: f32 = 0.6;
+/// Gap between the backs of the two lines of racks in a row.
+const BAY_BACK_GAP: f32 = 0.1;
+/// Rows of racks across an engine room, each two lines back to back:
+/// an even number, so an aisle runs down the middle from the entrance.
+const BAY_ROWS: usize = 2;
+/// Processes that share a bay, as the units of a rack.
+pub const BAY_LEVELS: usize = 5;
+/// Bays an engine room has beyond those its processes need when it is laid
+/// out, for the ones started later: this share of them, and at least this
+/// many.
+const BAY_SPARE_SHARE: usize = 3;
+const BAY_SPARE_MIN: usize = 24;
 
 /// Half the footprint (x, z) of the plinth that a room's `README.md` lies
 /// open on, and the height of its top.
@@ -707,6 +733,9 @@ pub enum LabelStyle {
     Month,
     /// The branches and tags that point at a commit, over its star.
     Ref,
+    /// The name on a rack in the engine room: small, and only
+    /// read from close by.
+    Plate,
 }
 
 /// A floating label at a point in the room (local).
@@ -762,6 +791,10 @@ pub struct RoomLayout {
     pub round: Option<Round>,
     pub pile: Option<Pile>,
     pub statues: Vec<Statue>,
+    /// Where an engine room's racks can stand (see the module docs):
+    /// the middle of each one's footprint on the floor, its front towards
+    /// +z of its frame, nearest the entrance first. Empty in other rooms.
+    pub bays: Vec<Place>,
 }
 
 impl RoomLayout {
@@ -795,6 +828,7 @@ impl RoomLayout {
             round: None,
             pile: None,
             statues: Vec::new(),
+            bays: Vec::new(),
         }
     }
 
@@ -1067,6 +1101,9 @@ struct DoorPlan {
     /// A pile of commits on the room's centre line: z of its middle, and
     /// its radius.
     pile: Option<(f32, f32)>,
+    /// Whether the room is an engine room, whose floor is kept for the
+    /// racks (see [`engine_bays`]) instead of freestanding bookcases.
+    engine: bool,
 }
 
 /// Rooms that get a fireplace: home directories.
@@ -1192,7 +1229,9 @@ fn bookcase_slots(width: f32, depth: f32, doors: &DoorPlan) -> Vec<(UnitKind, Pl
         }
     }
     let mut rows = Vec::new();
-    for (side, quarter) in [(-1.0, 1), (1.0, 3)] {
+    // An engine room's racks stand there instead.
+    let sides: &[(f32, i32)] = if doors.engine { &[] } else { &[(-1.0, 1), (1.0, 3)] };
+    for &(side, quarter) in sides {
         let mut cuts = cuts.clone();
         if let Some(hz) = hearth.filter(|_| side > 0.0) {
             // Leave space in front of the fireplace.
@@ -1219,6 +1258,35 @@ fn bookcase_slots(width: f32, depth: f32, doors: &DoorPlan) -> Vec<(UnitKind, Pl
         slots.extend(walls(i + 1, east_z, west_z));
     }
     slots
+}
+
+/// Where the racks of an engine room can stand: [`BAY_ROWS`] rows down
+/// the length of the room, each two lines back to back, with aisles of the
+/// same width between them and along the walls' bookcases, which leaves
+/// the stairwell clear. Like the rows of freestanding bookcases they are
+/// broken level with the side doorways. Nearest the entrance first.
+fn engine_bays(width: f32, depth: f32) -> Vec<Place> {
+    let row_d = 2.0 * BAY_DEPTH + BAY_BACK_GAP;
+    let inner = width - 2.0 * UnitKind::Wall.depth();
+    let aisle = (inner - BAY_ROWS as f32 * row_d) / (BAY_ROWS + 1) as f32;
+    let cuts: Vec<(f32, f32)> = (0..).map(side_z).take_while(|z| *z > -depth).map(door_cut).collect();
+    let mut bays = Vec::new();
+    for row in 0..BAY_ROWS {
+        let x = -inner / 2.0 + aisle + row_d / 2.0 + row as f32 * (row_d + aisle);
+        for (a, b) in free_stretches(-depth + ROW_END_ZONE, -ENTRY_ZONE, &cuts) {
+            let n = ((b - a) / BAY_PITCH).floor().max(0.0) as usize;
+            let first = a + (b - a - n as f32 * BAY_PITCH) / 2.0 + BAY_PITCH / 2.0;
+            for z in (0..n).map(|i| first + i as f32 * BAY_PITCH) {
+                // Back to back: one line faces west, the other east.
+                for (side, quarter) in [(-1.0, 3), (1.0, 1)] {
+                    let off = side * (BAY_BACK_GAP + BAY_DEPTH) / 2.0;
+                    bays.push(Place::new(Vec3::new(x + off, 0.0, z), quarter));
+                }
+            }
+        }
+    }
+    bays.sort_by(|a, b| b.pos.z.total_cmp(&a.pos.z).then(a.pos.x.total_cmp(&b.pos.x)));
+    bays
 }
 
 /// The floor that something at height `y` in a room is on.
@@ -1343,11 +1411,23 @@ pub fn compute(
         Err(e) => (Vec::new(), Some(e.to_string())),
     };
 
+    // The engine room: the folders of the processes are racks, which
+    // come and go, not rooms (unless the way to where we started leads
+    // through one).
+    let engine = procfs::is_root(path);
+    // How many processes there are of each name that shares racks.
+    let mut processes: std::collections::HashMap<(bool, String), usize> = Default::default();
     let mut rooms = Vec::new();
     let mut shelves = Vec::new();
     let mut files = Vec::new();
     for e in &entries {
         match e.kind {
+            EntryKind::Dir if engine && procfs::pid_of(&e.name).is_some() && !always_show.contains(&e.path) => {
+                // Gone again already, or not to be read: a rack for it
+                // all the same.
+                let (name, kernel) = procfs::identity(&e.path).unwrap_or((e.name.clone(), false));
+                *processes.entry((kernel, procfs::rack_name(&name, kernel).to_string())).or_default() += 1;
+            }
             EntryKind::Dir => match classify(e, show_hidden, always_show) {
                 Child::Room(r) => rooms.push(r),
                 Child::Shelf(d, f) => shelves.push((d, f)),
@@ -1476,26 +1556,38 @@ pub fn compute(
         pile: heap
             .as_ref()
             .map(|h| (-(PILE_PLINTH_Z + PLINTH_HALF.y + PILE_GAP + h.radius), h.radius)),
+        engine,
+    };
+    let bays_wanted = if engine {
+        let taken: usize = processes.values().map(|n| n.div_ceil(BAY_LEVELS)).sum();
+        taken + (taken / BAY_SPARE_SHARE).max(BAY_SPARE_MIN)
+    } else {
+        0
     };
     let side_slots = ground.len().div_ceil(2);
     let min_depth = (side_slots as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN)
         .max(8.0)
         .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z));
 
-    // The room is made deeper until its bookcases hold all the books: each
-    // step is room for one more bookcase along every wall and row.
+    // The room is made deeper until its bookcases hold all the books (and
+    // an engine room has the bays it wants): each step is room for one more
+    // bookcase along every wall and row.
     let arrange = |width: f32| {
         (0usize..)
             .find_map(|step| {
                 let depth = min_depth + step as f32 * UNIT_W;
+                if engine && engine_bays(width, depth).len() < bays_wanted {
+                    return None;
+                }
                 let slots = bookcase_slots(width, depth, &plan);
                 fill_slots(&groups, &slots).map(|(u, b)| (depth, u, b))
             })
             .unwrap()
     };
-    // Multi-floor rooms are always wide, so the stairs are not too steep.
+    // Multi-floor rooms are always wide, so the stairs are not too steep,
+    // and so are engine rooms, for their rows of racks.
     let first_w = match plan.pile {
-        _ if floors > 1 => MAX_ROOM_W,
+        _ if floors > 1 || engine => MAX_ROOM_W,
         Some(_) => PILE_ROOM_W,
         None => MIN_ROOM_W,
     };
@@ -1555,6 +1647,7 @@ pub fn compute(
             entry,
             pos: Vec3::new(0.0, 0.0, plinth_z(depth, &plan)),
         }),
+        bays: if engine { engine_bays(width, depth) } else { Vec::new() },
         ..common
     };
     if let (Some(stats), Some(heap), Some((z, _))) = (&stats, &heap, plan.pile) {
@@ -1852,6 +1945,57 @@ pub mod tests {
     fn corridor(place: Place) -> Aabb {
         let h = DOOR_W / 2.0 + WALL_T;
         place.aabb(Vec3::new(-h, 0.0, 0.0), Vec3::new(h, DOOR_H, CORRIDOR_LEN))
+    }
+
+
+    #[test]
+    fn engine_bays_keep_clear() {
+        for side_doors in 0..5 {
+            for stairs in [false, true] {
+                let side: Vec<f32> = (0..side_doors).map(side_z).collect();
+                let depth = (side_doors as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN).max(8.0) + 3.0;
+                let plan = DoorPlan {
+                    entrance: true,
+                    north: !stairs,
+                    east_z: side.clone(),
+                    west_z: side.clone(),
+                    upper: vec![],
+                    stairs,
+                    hearth: false,
+                    plinth: false,
+                    pile: None,
+                    engine: true,
+                };
+                let case = format!("{side_doors} doors, stairs {stairs}");
+                let bays = engine_bays(MAX_ROOM_W, depth);
+                assert!(!bays.is_empty(), "{case}: no bays");
+                // No freestanding bookcases in their way.
+                let slots = bookcase_slots(MAX_ROOM_W, depth, &plan);
+                assert!(slots.iter().all(|(kind, _)| *kind == UnitKind::Wall), "{case}");
+                let inner = MAX_ROOM_W / 2.0 - UnitKind::Wall.depth();
+                for (i, bay) in bays.iter().enumerate() {
+                    let (x, z) = (bay.pos.x, bay.pos.z);
+                    // An aisle a person fits through along the walls' bookcases.
+                    assert!(x.abs() + BAY_DEPTH / 2.0 < inner - 1.0, "{case}: bay at {x} by the wall");
+                    assert!(z + BAY_PITCH / 2.0 <= -ENTRY_ZONE + 1e-3, "{case}: bay in the entrance");
+                    assert!(z - BAY_PITCH / 2.0 >= -depth + ROW_END_ZONE - 1e-3, "{case}: bay at the far wall");
+                    for d in &side {
+                        let (d0, d1) = door_cut(*d);
+                        assert!(z + BAY_PITCH / 2.0 <= d0 + 1e-3 || z - BAY_PITCH / 2.0 >= d1 - 1e-3, "{case}: bay in a crossing");
+                    }
+                    // Room to pass between the stairs and the racks.
+                    assert!(x.abs() + BAY_DEPTH / 2.0 < MAX_ROOM_W / 2.0 - STAIR_W - 1.0, "{case}: bay by the stairs");
+                    // An aisle down the middle, from the entrance on.
+                    assert!(x.abs() - BAY_DEPTH / 2.0 > 1.0, "{case}: bay in the middle aisle");
+                    // Nearest the entrance first, and no two in one place.
+                    assert!(i == 0 || bays[i - 1].pos.z >= z, "{case}: out of order");
+                    for other in &bays[..i] {
+                        let apart = (other.pos - bay.pos).abs();
+                        assert!(apart.x >= BAY_DEPTH - 1e-3 || apart.z >= BAY_PITCH - 1e-3, "{case}: bays overlap");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -2153,6 +2297,7 @@ pub mod tests {
                         hearth: true,
                         plinth: false,
                         pile: None,
+                        engine: false,
                     };
                     let case = format!("{east_doors} doors, stairs {stairs}, depth {depth}");
                     let hz = hearth_z(depth, &plan).unwrap_or_else(|| panic!("{case}: no fireplace"));

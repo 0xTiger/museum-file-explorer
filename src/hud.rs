@@ -10,6 +10,7 @@ use crate::gitlog;
 use crate::imageview::ImagePreview;
 use crate::markdown::{self, Content, Span};
 use crate::player::{LookTarget, Player, Preview};
+use crate::procfs;
 use crate::world::{CommitsLabel, Explorer, InteractKind, Interactable, VisibleRooms, WorldLabel};
 
 /// Labels of other rooms are only shown this close (they'd show through walls).
@@ -602,6 +603,9 @@ fn update_path_text(explorer: Res<Explorer>, mut text: Single<&mut Text, With<Pa
         if l.floors > 1 {
             s += &format!(", {} floors", l.floors);
         }
+        if !l.bays.is_empty() {
+            s += ", a rack unit for each process";
+        }
     }
     if !explorer.show_hidden && gallery.is_none() {
         s += "  (hidden files not shown)";
@@ -638,6 +642,20 @@ fn update_target_text(
     };
     let s = match (item.kind, e.kind) {
         (InteractKind::Commit, _) => format!("{}\n[E] git show --stat", e.name),
+        (InteractKind::Process, _) => {
+            let pid = procfs::pid_at(&e.path).unwrap_or(0);
+            match procfs::lookup(pid) {
+                Some(p) => format!(
+                    "{}  (process {pid}{})\n{} - {:.1}% of a CPU - {}\n[E] read status",
+                    p.name,
+                    if p.kernel { ", kernel thread" } else { "" },
+                    procfs::state_name(p.state),
+                    p.cpu * 100.0,
+                    fsread::human_size(p.rss)
+                ),
+                None => format!("{}  (process {pid})\nexited", e.name),
+            }
+        }
         (_, EntryKind::File) => format!(
             "{}{link}\n{} - modified {}{ro}\n[E] read",
             e.name,

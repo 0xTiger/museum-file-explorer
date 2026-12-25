@@ -325,11 +325,18 @@ fn interact(
         return;
     }
     let entry = &item.entry;
-    let already_open = preview.0.as_ref().is_some_and(|(p, _)| *p == entry.path);
+    // What a unit of the engine room opens is a file in its process's folder.
+    let opens = if item.kind == InteractKind::Process { entry.path.join("status") } else { entry.path.clone() };
+    let already_open = preview.0.as_ref().is_some_and(|(p, _)| *p == opens);
     preview.0 = if already_open {
         None
     } else if item.kind == InteractKind::Commit {
         Some((entry.path.clone(), gitlog::show(&entry.path)))
+    } else if item.kind == InteractKind::Process {
+        // The kernel's own account of the process, kept up to date while
+        // it is open (see `fsread::is_live`).
+        let text = fsread::preview(&opens);
+        Some((opens, text))
     } else if entry.kind == EntryKind::File && fsread::is_image(&entry.name) {
         image.start(entry.path.clone());
         Some((entry.path.clone(), "loading image...".into()))

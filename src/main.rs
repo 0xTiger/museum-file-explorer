@@ -4,7 +4,8 @@
 //! and reads the first few KiB of files for previews (all of an image or
 //! audio file, to show or play it). It never writes,
 //! creates, moves or deletes anything. For git repositories it runs `git`
-//! to list and show their history, which only reads too.
+//! to list and show their history, which only reads too. In `/proc` it reads
+//! the processes' `stat` files once a second while they are in view.
 //!
 //! Usage: museum-file-explorer [DIRECTORY]
 
@@ -25,6 +26,7 @@ mod noise;
 mod pcb;
 mod pile;
 mod player;
+mod procfs;
 mod world;
 
 use std::path::PathBuf;
