@@ -44,17 +44,17 @@ fn kind(subject: &str) -> Option<String> {
     (!word.is_empty() && rest.starts_with(':')).then(|| word.to_lowercase())
 }
 
-/// The colour (sRGB) of a commit's cube, by its kind: pastel blue for a
-/// feature, grey for a chore, red for a fix, pink for refactoring and
-/// white for performance; green for commits of any other kind or of none.
+/// The colour (sRGB) of a commit's cube, by its kind: blue for a feature,
+/// orange for a chore, red for a fix, pink for refactoring and white for
+/// performance; grey for commits of any other kind or of none.
 fn kind_color(subject: &str) -> [f32; 3] {
     match kind(subject).as_deref() {
-        Some("feat") => [0.62, 0.77, 0.96],
-        Some("chore") => [0.72, 0.72, 0.75],
-        Some("fix") => [0.96, 0.54, 0.51],
-        Some("refactor") => [0.98, 0.74, 0.88],
-        Some("perf") => [0.95, 0.95, 0.92],
-        _ => [0.70, 0.88, 0.70],
+        Some("feat") => [0.24, 0.50, 0.94],
+        Some("chore") => [0.98, 0.62, 0.10],
+        Some("fix") => [0.88, 0.20, 0.19],
+        Some("refactor") => [0.95, 0.40, 0.70],
+        Some("perf") => [0.95, 0.95, 0.93],
+        _ => [0.52, 0.52, 0.54],
     }
 }
 
@@ -243,10 +243,12 @@ mod tests {
         }
         let kinds = ["feat: x", "chore: x", "fix: x", "refactor: x", "perf: x", "docs: x"].map(kind_color);
         for (i, a) in kinds.iter().enumerate() {
-            assert!(kinds[..i].iter().all(|b| a != b));
-            // Pastel: light, whatever the hue.
-            assert!(a.iter().sum::<f32>() > 2.0);
+            // Told apart at a glance.
+            assert!(kinds[..i].iter().all(|b| Vec3::from(*a).distance(Vec3::from(*b)) > 0.4));
         }
+        // Grey where the kind isn't one of those.
+        let [r, g, b] = kind_color("docs: x");
+        assert!((r - g).abs() < 0.03 && (g - b).abs() < 0.03 && r < 0.7);
         assert_eq!(kind_color("update things"), kind_color("docs: x"));
         assert_ne!(kind_color("fixes: x"), kind_color("fix: x"));
     }
