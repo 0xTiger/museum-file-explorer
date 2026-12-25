@@ -613,7 +613,8 @@ pub struct Pile {
 pub struct Statue {
     /// Where it stands (local), facing along its own +z.
     pub place: Place,
-    pub name: String,
+    /// Whether it is of a bot, which has an antenna.
+    pub bot: bool,
     /// Height of its plinth: the more commits, the higher.
     pub plinth: f32,
 }
@@ -1689,8 +1690,9 @@ fn round_room(
     // turns.
     let places = ((std::f32::consts::TAU * ring / STATUE_PITCH) as usize).saturating_sub(1);
     let count = stats.authors.len().min(places).min(MAX_STATUES);
-    let most = stats.authors.first().map_or(1, |a| a.1).max(1) as f32;
-    for (rank, (name, commits)) in stats.authors.iter().take(count).enumerate() {
+    let most = stats.authors.first().map_or(1, |a| a.commits).max(1) as f32;
+    for (rank, author) in stats.authors.iter().take(count).enumerate() {
+        let (name, commits) = (&author.name, &author.commits);
         // A few statues stay on the side of the entrance.
         let step = (rank / 2 + 1) as f32 * std::f32::consts::TAU / (count + 1).max(8) as f32;
         let bearing = if rank % 2 == 0 { PI - step } else { PI + step };
@@ -1698,32 +1700,21 @@ fn round_room(
         let plinth = 0.45 + 0.5 * ((*commits as f32).ln_1p() / most.ln_1p());
         // Facing away from the pile.
         let place = Place::turned(pos, PI - bearing);
-        // A band in the colour of the author's cubes round the plinth.
-        l.paint.push((
-            Transform::from_translation(pos + Vec3::Y * (plinth - 0.1))
-                .with_rotation(place.rotation())
-                .with_scale(Vec3::new(STATUE_PLINTH + 0.02, 0.07, STATUE_PLINTH + 0.02)),
-            Color::hsl(author_hue(name), 0.8, 0.5),
-        ));
         let commits_text = if *commits == 1 { "1 commit".into() } else { format!("{commits} commits") };
         l.captions.push(Caption {
             pos: pos + Vec3::Y * (plinth + STATUE_H + 0.3),
             text: format!("{name}\n{commits_text}"),
             style: LabelStyle::Plain,
         });
-        l.statues.push(Statue { place, name: name.clone(), plinth });
+        l.statues.push(Statue { place, bot: author.bot, plinth });
     }
     l
 }
 
-/// Width of a statue's plinth, and height of the figure on it.
+/// Width of a statue's plinth, and height of the figure on it, to the top
+/// of the hammer it holds up.
 pub const STATUE_PLINTH: f32 = 0.7;
-pub const STATUE_H: f32 = 1.75;
-
-/// Hue (degrees) of an author's cubes in the pile of commits.
-pub fn author_hue(name: &str) -> f32 {
-    hash01(name, 31) * 360.0
-}
+pub const STATUE_H: f32 = 2.0;
 
 /// Hue (degrees) for a file type. Common types get hand-picked colours,
 /// everything else a stable hue derived from the extension.
@@ -2303,6 +2294,7 @@ pub mod tests {
                 radii.push(shape.radius);
                 assert_eq!((l.width, l.depth), (2.0 * shape.radius, 2.0 * shape.radius));
                 assert_eq!(l.statues.len(), 5.min(commits));
+                assert!(l.statues.iter().all(|s| !s.bot));
                 assert_eq!(l.captions.len(), l.statues.len());
                 assert!((pile.centre - shape.centre).length() < 1e-4);
                 for (i, s) in l.statues.iter().enumerate() {

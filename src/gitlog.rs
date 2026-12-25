@@ -284,7 +284,47 @@ pub struct PileCommit {
     pub author: String,
     date: String,
     pub refs: String,
-    subject: String,
+    pub subject: String,
+}
+
+/// One of a repository's authors.
+pub struct Author {
+    pub name: String,
+    /// How many commits they made.
+    pub commits: usize,
+    /// Whether they are a program rather than a person (see [`is_bot`]).
+    pub bot: bool,
+}
+
+/// Names (in lower case) that programs commit under which nothing else
+/// about them gives away: coding agents, CI and hosting services. GitHub's
+/// apps are here too, as they are named where their `[bot]` is left off.
+const KNOWN_BOTS: [&str; 10] = [
+    "blacksmith-sh",
+    "claude",
+    "copilot-swe-agent",
+    "cubic-dev-ai",
+    "cursor",
+    "cursor agent",
+    "dependabot",
+    "fly.io",
+    "github-actions",
+    "onlook",
+];
+
+/// Whether an author's name or e-mail address is a bot's: one of
+/// [`KNOWN_BOTS`], marked `[bot]` as GitHub's apps are (`dependabot[bot]`),
+/// with "bot" as a word of its own (`renovate-bot`, `Release Bot`), or a
+/// single word ending in it (`mergifybot`). A surname like Talbot, after a
+/// first name, is not.
+pub fn is_bot(name: &str, email: &str) -> bool {
+    let name = name.trim().to_lowercase();
+    let mut words = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
+    KNOWN_BOTS.contains(&name.as_str())
+        || name.contains("[bot]")
+        || email.to_lowercase().contains("[bot]")
+        || words.clone().any(|w| w == "bot")
+        || (words.clone().count() == 1 && words.next().is_some_and(|w| w.len() > 3 && w.ends_with("bot")))
 }
 
 impl PileCommit {
@@ -304,8 +344,8 @@ pub struct Stats {
     pub count: usize,
     /// Them, newest first, up to [`PILE_MAX`].
     pub commits: Vec<PileCommit>,
-    /// The authors and how many commits each made, most first.
-    pub authors: Vec<(String, usize)>,
+    /// The authors, those of most commits first.
+    pub authors: Vec<Author>,
 }
 
 /// Something git is asked for in the background.
@@ -356,17 +396,20 @@ fn read_stats(repo: &Path) -> Option<Stats> {
             &format!("--max-count={PILE_MAX}"),
             "--no-show-signature",
             "--no-color",
-            "--format=%h%x1f%aN%x1f%ci%x1f%D%x1f%s",
+            "--format=%h%x1f%aN%x1f%aE%x1f%ci%x1f%D%x1f%s",
         ],
     )?;
     let mut commits = Vec::new();
-    let mut by_author: HashMap<&str, usize> = HashMap::new();
+    // Commits of each author, and whether any of them is a bot's.
+    let mut by_author: HashMap<&str, (usize, bool)> = HashMap::new();
     for line in out.lines() {
-        let mut f = line.splitn(5, '\x1f');
-        let (Some(short), Some(author)) = (f.next(), f.next()) else {
+        let mut f = line.splitn(6, '\x1f');
+        let (Some(short), Some(author), Some(email)) = (f.next(), f.next(), f.next()) else {
             continue;
         };
-        *by_author.entry(author).or_default() += 1;
+        let known = by_author.entry(author).or_insert_with(|| (0, is_bot(author, "")));
+        known.0 += 1;
+        known.1 |= email.contains("[bot]");
         let mut next = || f.next().unwrap_or_default().to_owned();
         commits.push(PileCommit {
             short: short.to_owned(),
@@ -376,9 +419,14 @@ fn read_stats(repo: &Path) -> Option<Stats> {
             subject: next(),
         });
     }
-    let mut authors: Vec<(String, usize)> = by_author.into_iter().map(|(a, n)| (a.to_owned(), n)).collect();
-    authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Some(Stats { count, commits, authors })
+    let authors = by_author.into_iter().map(|(name, (commits, bot))| Author { name: name.to_owned(), commits, bot });
+    Some(Stats { count, commits, authors: by_commits(authors.collect()) })
+}
+
+/// Authors in the order they are shown in: those of most commits first.
+fn by_commits(mut authors: Vec<Author>) -> Vec<Author> {
+    authors.sort_by(|a, b| b.commits.cmp(&a.commits).then_with(|| a.name.cmp(&b.name)));
+    authors
 }
 
 /// Makes `stats` those of `repo` without asking git.
@@ -399,16 +447,15 @@ pub fn fake_stats(count: usize, authors: usize) -> Stats {
             author: name(i),
             date: "2026-12-24 10:00:00 +0000".into(),
             refs: if i == 0 { "HEAD -> main".into() } else { String::new() },
-            subject: "a change".into(),
+            subject: ["feat: a change", "fix(ui)!: a change", "a change"][i % 3].into(),
         })
         .collect();
     let mut by_author: HashMap<String, usize> = HashMap::new();
     for c in &commits {
         *by_author.entry(c.author.clone()).or_default() += 1;
     }
-    let mut authors: Vec<(String, usize)> = by_author.into_iter().collect();
-    authors.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Stats { count, commits, authors }
+    let authors = by_author.into_iter().map(|(name, commits)| Author { bot: is_bot(&name, ""), name, commits });
+    Stats { count, commits, authors: by_commits(authors.collect()) }
 }
 
 /// What the doorway to a history hall says, given its repository's
@@ -1014,6 +1061,26 @@ mod tests {
         assert_eq!(g.tails().len(), 1);
         // The merge's second parent gets a colour of its own.
         assert_ne!(g.nodes[0].1, g.nodes[3].1);
+    }
+
+    #[test]
+    fn bots_are_told_from_people() {
+        for name in ["dependabot[bot]", "github-actions[bot]", "renovate-bot", "Release Bot", "mergifybot", "BOT"] {
+            assert!(is_bot(name, "someone@example.com"), "{name}");
+        }
+        // Known by name alone, however it is written.
+        for name in ["Cursor Agent", "Claude", " claude ", "Fly.io", "Onlook", "github-actions", "copilot-swe-agent"] {
+            assert!(is_bot(name, "someone@example.com"), "{name}");
+        }
+        assert!(KNOWN_BOTS.iter().all(|name| *name == name.trim().to_lowercase()));
+        // Only the whole name counts.
+        for name in ["Claude Shannon", "Jean-Claude", "Cursor Agent Smith", "fly", "onlooker"] {
+            assert!(!is_bot(name, "someone@example.com"), "{name}");
+        }
+        assert!(is_bot("Renovate", "29139614+renovate[bot]@users.noreply.github.com"));
+        for name in ["", "Bo", "bot1234 smith", "Charles Talbot", "Abbot Costello", "Robot Wars Fan", "0xTiger"] {
+            assert!(!is_bot(name, "someone@example.com"), "{name}");
+        }
     }
 
     #[test]

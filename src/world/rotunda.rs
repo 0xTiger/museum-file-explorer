@@ -388,8 +388,8 @@ fn stairs(b: &mut Builder, assets: &Assets3d, round: &Round, floors: usize, top:
     railing(b, &trim, at(low, r1, top_floor), at(low, strip, top_floor));
 }
 
-/// A statue of an author on its plinth: a figure of a few blocks, which
-/// stands a little differently for each author.
+/// A statue of an author on its plinth: a figure of a few blocks, one arm
+/// up with a hammer in its hand. A bot has an antenna on its head.
 pub(super) fn statue(b: &mut Builder, assets: &Assets3d, statue: &Statue) {
     let frame = statue.place;
     let (stone, marble) = (&assets.stone, &assets.marble);
@@ -410,14 +410,19 @@ pub(super) fn statue(b: &mut Builder, assets: &Assets3d, statue: &Statue) {
     part(Vec3::new(-0.24, 0.82, -0.13), Vec3::new(0.24, 1.4, 0.13));
     part(Vec3::new(-0.06, 1.4, -0.06), Vec3::new(0.06, 1.47, 0.06));
     part(Vec3::new(-0.11, 1.47, -0.12), Vec3::new(0.11, 1.72, 0.12));
-    // One arm hangs; the other hangs too, is raised, or holds out a book.
+    // One arm hangs, the other is up, a hammer in its hand: the shaft
+    // through the fist and square to the arm, pointing forwards, the head
+    // across the end of it. All of a piece with the figure.
     part(Vec3::new(-0.34, 0.82, -0.07), Vec3::new(-0.25, 1.38, 0.07));
-    match (layout::hash01(&statue.name, 41) * 3.0) as usize {
-        0 => part(Vec3::new(0.25, 0.82, -0.07), Vec3::new(0.34, 1.38, 0.07)),
-        1 => part(Vec3::new(0.25, 1.26, -0.07), Vec3::new(0.34, 1.9, 0.07)),
-        _ => {
-            part(Vec3::new(0.25, 1.24, -0.07), Vec3::new(0.34, 1.38, 0.5));
-            part(Vec3::new(0.16, 1.38, 0.3), Vec3::new(0.43, 1.42, 0.52));
-        }
+    part(Vec3::new(0.25, 1.26, -0.07), Vec3::new(0.34, 1.9, 0.07));
+    let (x, y) = (0.295, 1.83);
+    part(Vec3::new(x - 0.02, y - 0.02, -0.14), Vec3::new(x + 0.02, y + 0.02, 0.44));
+    part(Vec3::new(x - 0.055, y - 0.13, 0.36), Vec3::new(x + 0.055, y + 0.12, 0.48));
+    if statue.bot {
+        // An antenna on the side of the head away from the hammer: a rod
+        // with a knob on its tip.
+        let foot = Vec3::new(-0.06, 1.72, 0.0);
+        part(foot - Vec3::new(0.012, 0.0, 0.012), foot + Vec3::new(0.012, 0.2, 0.012));
+        part(foot + Vec3::new(-0.035, 0.2, -0.035), foot + Vec3::new(0.035, 0.27, 0.035));
     }
 }

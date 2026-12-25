@@ -19,7 +19,7 @@ use bevy::prelude::*;
 
 use crate::fsread::EntryKind;
 use crate::gitlog::{self, Stats};
-use crate::layout::{Face, GLINT_ALPHA, Mark, Pile, RoomLayout, author_hue, hash01};
+use crate::layout::{Face, GLINT_ALPHA, Mark, Pile, RoomLayout, hash01};
 
 /// Edge of a cube, and of a cell of the grid.
 pub const CUBE: f32 = 0.4;
@@ -28,6 +28,35 @@ pub const CUBE: f32 = 0.4;
 const STEEP: i32 = 3;
 /// The player is kept out of the heap even where it is lower than this.
 const SOLID_H: f32 = 1.0;
+
+/// The kind of a commit, if its subject says so as conventional commits do:
+/// `feat: ...`, `fix(parser): ...`, `refactor!: ...`. In lower case.
+fn kind(subject: &str) -> Option<String> {
+    let subject = subject.trim_start();
+    let word = subject.split(|c: char| !c.is_ascii_alphabetic()).next()?;
+    let rest = &subject[word.len()..];
+    // A scope in brackets and a `!` may come before the colon.
+    let rest = match rest.strip_prefix('(') {
+        Some(scope) => &scope[scope.find(')')? + 1..],
+        None => rest,
+    };
+    let rest = rest.strip_prefix('!').unwrap_or(rest);
+    (!word.is_empty() && rest.starts_with(':')).then(|| word.to_lowercase())
+}
+
+/// The colour (sRGB) of a commit's cube, by its kind: pastel blue for a
+/// feature, grey for a chore, red for a fix, pink for refactoring and
+/// white for performance; green for commits of any other kind or of none.
+fn kind_color(subject: &str) -> [f32; 3] {
+    match kind(subject).as_deref() {
+        Some("feat") => [0.62, 0.77, 0.96],
+        Some("chore") => [0.72, 0.72, 0.75],
+        Some("fix") => [0.96, 0.54, 0.51],
+        Some("refactor") => [0.98, 0.74, 0.88],
+        Some("perf") => [0.95, 0.95, 0.92],
+        _ => [0.70, 0.88, 0.70],
+    }
+}
 
 /// Where each commit's cube is.
 pub struct Heap {
@@ -107,7 +136,6 @@ impl Heap {
         let hall = l.path.join(gitlog::ROOM_NAME);
         let taken: HashSet<IVec3> = self.cells.iter().copied().collect();
         let corner = |cell: IVec3| centre + (cell.as_vec3() - Vec3::new(0.5, 0.0, 0.5)) * CUBE;
-        let last = self.cells.len().saturating_sub(1).max(1) as f32;
         // Each side a cube can show (never the one it lies on), with two
         // directions along it.
         const SIDES: [(IVec3, IVec3, IVec3); 5] = [
@@ -117,21 +145,17 @@ impl Heap {
             (IVec3::Z, IVec3::X, IVec3::Y),
             (IVec3::NEG_Z, IVec3::Y, IVec3::X),
         ];
-        for (i, (cell, commit)) in self.cells.iter().zip(&stats.commits).enumerate() {
+        for (cell, commit) in self.cells.iter().zip(&stats.commits) {
             let open: Vec<_> = SIDES.iter().filter(|(d, ..)| !taken.contains(&(*cell + *d))).collect();
             if open.is_empty() {
                 continue;
             }
-            // Each author's cubes have a hue of their own; new commits are
-            // vivid, old ones faded, and no two quite alike. The tip of the
-            // main branch glints.
-            let fresh = 1.0 - (i as f32 / last).powf(0.6);
-            let shade = hash01(&commit.short, 5) - 0.5;
-            let color = Color::hsl(
-                author_hue(&commit.author),
-                0.2 + 0.65 * fresh,
-                0.56 - 0.1 * fresh + 0.14 * shade,
-            );
+            // Coloured by the kind of commit, no two cubes quite alike in
+            // shade, so they can be told apart. The tip of the main branch
+            // glints.
+            let shade = 1.0 + 0.14 * (hash01(&commit.short, 5) - 0.5);
+            let [r, g, b] = kind_color(&commit.subject).map(|c| (c * shade).min(1.0));
+            let color = Color::srgb(r, g, b);
             let color = if gitlog::is_main(&commit.refs) { color.with_alpha(GLINT_ALPHA) } else { color };
             let min = corner(*cell);
             let middle = min + Vec3::splat(CUBE / 2.0);
@@ -198,6 +222,34 @@ impl Heap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn commits_are_coloured_by_their_kind() {
+        for (subject, expected) in [
+            ("feat: a thing", Some("feat")),
+            ("fix(parser): a thing", Some("fix")),
+            ("refactor!: a thing", Some("refactor")),
+            ("Perf(core)!: a thing", Some("perf")),
+            ("  chore: a thing", Some("chore")),
+            ("docs: a thing", Some("docs")),
+            ("fix a thing", None),
+            ("fixes: a thing", Some("fixes")),
+            ("fix(parser: a thing", None),
+            ("Merge branch 'main'", None),
+            (": nothing", None),
+            ("", None),
+        ] {
+            assert_eq!(kind(subject).as_deref(), expected, "{subject:?}");
+        }
+        let kinds = ["feat: x", "chore: x", "fix: x", "refactor: x", "perf: x", "docs: x"].map(kind_color);
+        for (i, a) in kinds.iter().enumerate() {
+            assert!(kinds[..i].iter().all(|b| a != b));
+            // Pastel: light, whatever the hue.
+            assert!(a.iter().sum::<f32>() > 2.0);
+        }
+        assert_eq!(kind_color("update things"), kind_color("docs: x"));
+        assert_ne!(kind_color("fixes: x"), kind_color("fix: x"));
+    }
 
     /// Every cube rests on the floor or on another, none shares its cell,
     /// and the heap is higher in the middle than at its edge without being
