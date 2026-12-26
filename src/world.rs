@@ -41,10 +41,12 @@
 //! shadows all the same: from shadow maps drawn once, when the room is
 //! built (see `shadow.rs`), which the shader looks things up in.
 //!
-//! A room is built once and stays as it is, with two exceptions: the
+//! A room is built once and stays as it is, with three exceptions: the
 //! machines of the engine room, which follow the processes they stand for
-//! (see `engine.rs`), and the canvases of its pictures, which are blank
-//! until their images are loaded (see `pictures.rs`).
+//! (see `engine.rs`), the canvases of its pictures, which are blank
+//! until their images are loaded (see `pictures.rs`), and the flecks that
+//! come off the rooms in a folder for temporary files and their books
+//! (see `dust.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -65,6 +67,7 @@ use crate::layout::{self, *};
 use crate::pcb;
 use crate::player::{EYE_HEIGHT, Player};
 
+mod dust;
 mod engine;
 mod htop;
 mod pictures;
@@ -202,6 +205,7 @@ impl Plugin for WorldPlugin {
                     (detect_current, refresh_known, engine::run_engines, stream_rooms, cull_rooms).chain(),
                     cycle_random_hues,
                     animate_fires,
+                    dust::animate,
                     htop::update,
                     pictures::load.after(stream_rooms),
                     pictures::animate,
@@ -2023,6 +2027,8 @@ fn spawn_room(
     // Merge the static boxes into one mesh per material, and all books into
     // one vertex-coloured mesh: a handful of render entities per room
     // instead of thousands.
+    // What a room that crumbles is built of (see `dust.rs`).
+    let crumbling = dust::crumbles(l).then(|| meshes.clone());
     let mut groups = group_by_material(meshes);
     let mut books = Vec::new();
     let mut random: [Vec<_>; 2] = default();
@@ -2205,6 +2211,9 @@ fn spawn_room(
         htop::spawn(commands, assets, mesh_assets, l, meshes, room_slot, room_height(floors));
     }
     pictures::spawn(commands, assets, l, floors, meshes, room_slot);
+    if let Some(boxes) = crumbling {
+        dust::spawn(commands, assets, mesh_assets, l, floors, &boxes, meshes, room_slot);
+    }
     // The spotlights' shadow maps, for as many of them as there are layers
     // left: the others shine through everything. Each map on a thread of
     // its own.

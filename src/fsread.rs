@@ -237,6 +237,30 @@ pub fn is_notice(text: &str) -> bool {
     text == "<empty file>" || text.starts_with("<cannot read: ") || text.starts_with("<binary file>\n")
 }
 
+/// Whether `path` is a folder for temporary files or anywhere inside one:
+/// the one the system gives programs for theirs (`/tmp` or `$TMPDIR`, `%TEMP%` on Windows), or
+/// one of the others there usually are (`/var/tmp`, `C:\Windows\Temp`).
+pub fn in_temp_dir(path: &Path) -> bool {
+    static DIRS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let dirs = DIRS.get_or_init(|| {
+        let mut dirs = vec![std::env::temp_dir()];
+        if cfg!(unix) {
+            dirs.extend(["/tmp", "/var/tmp"].map(PathBuf::from));
+        }
+        if cfg!(windows)
+            && let Some(root) = std::env::var_os("SystemRoot")
+        {
+            dirs.push(PathBuf::from(root).join("Temp"));
+        }
+        // Also as they really are, where they are links (as `/tmp` is on
+        // macOS) or are spelt otherwise.
+        let real: Vec<PathBuf> = dirs.iter().filter_map(|dir| dir.canonicalize().ok()).collect();
+        dirs.extend(real);
+        dirs
+    });
+    dirs.iter().any(|dir| path.starts_with(dir))
+}
+
 /// Files in `/proc` whose preview is kept up to date while it is open.
 const LIVE_PROC: &[&str] = &["uptime", "loadavg", "meminfo", "stat", "interrupts"];
 

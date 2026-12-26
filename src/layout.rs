@@ -659,6 +659,8 @@ pub struct Book {
     pub place: Place,
     /// Full size, in its own frame.
     pub size: Vec3,
+    /// Which way along its own z axis (1 or -1) is out of the bookcase.
+    pub front: f32,
     /// Set if it is no book but a video tape, lying flat: which way along
     /// its own z axis (1 or -1) its labelled edge faces, out of the
     /// bookcase.
@@ -1745,6 +1747,9 @@ fn fill_slots(
                 entry,
                 place: Place { pos: place.apply(c), ..place },
                 size,
+                // A wall bookcase has one face, a freestanding one a
+                // face on either side of its middle.
+                front: if fill.kind == UnitKind::Wall { 1.0 } else { c.z.signum() },
                 tape,
                 sealed,
                 papers,
