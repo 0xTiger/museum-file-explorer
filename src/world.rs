@@ -2045,6 +2045,29 @@ fn spawn_room(
             ));
             continue;
         }
+        // A file of secrets: a book bound in dark leather, clasped shut by
+        // brass straps, with a padlock hanging on the spine from the
+        // middle one.
+        if let Some(front) = book.sealed {
+            let part = |at: Vec3, size: Vec3| book.place.transform().with_translation(book.place.apply(at)).with_scale(size);
+            let s = book.size;
+            let brass = Color::srgb(0.72, 0.53, 0.16).to_linear().to_f32_array();
+            let steel = Color::srgb(0.42, 0.43, 0.45).to_linear().to_f32_array();
+            books.push((tf, Color::srgb(0.2, 0.03, 0.035).to_linear().to_f32_array()));
+            for y in [-0.32, 0.0, 0.32] {
+                books.push((part(Vec3::Y * (y * s.y), Vec3::new(s.x + 0.006, 0.016, s.z + 0.006)), brass));
+            }
+            // The lock's body, below the strap, and its shackle through it.
+            let out = front * (s.z / 2.0 + 0.011);
+            let lock = Vec3::new(0.042, 0.036, 0.016);
+            books.push((part(Vec3::new(0.0, -0.034, out), lock), brass));
+            books.push((part(Vec3::new(0.0, -0.036, out + front * 0.008), Vec3::new(0.008, 0.012, 0.002)), [0.0, 0.0, 0.0, 1.0]));
+            for x in [-0.012, 0.012] {
+                books.push((part(Vec3::new(x, -0.004, out), Vec3::new(0.006, 0.024, 0.006)), steel));
+            }
+            books.push((part(Vec3::new(0.0, 0.011, out), Vec3::new(0.03, 0.006, 0.006)), steel));
+            continue;
+        }
         // The random devices' books are meshes of their own, coloured by
         // their material, which changes hue over time.
         let entry = &book.entry;

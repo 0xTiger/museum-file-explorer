@@ -660,6 +660,10 @@ pub struct Book {
     /// its own z axis (1 or -1) its labelled edge faces, out of the
     /// bookcase.
     pub tape: Option<f32>,
+    /// Set if it is a file of secrets (see [`fsread::is_secret`]), a book
+    /// clasped shut with a padlock on its spine: which way along its own
+    /// z axis (1 or -1) the spine faces, out of the bookcase.
+    pub sealed: Option<f32>,
 }
 
 /// Size of a video tape lying flat: along the shelf, its thickness, and
@@ -1333,8 +1337,17 @@ pub fn hash01(s: &str, salt: u64) -> f32 {
     (h.finish() % 10_000) as f32 / 10_000.0
 }
 
+/// Whether a file is shown as a book clasped and locked.
+fn is_sealed(e: &FsEntry) -> bool {
+    e.kind == EntryKind::File && fsread::is_secret(&e.name)
+}
+
+/// The least thickness of a sealed book: room for the padlock on its spine.
+pub const SEALED_MIN_T: f32 = 0.06;
+
 fn book_size(e: &FsEntry) -> Vec3 {
     let thickness = (0.03 + 0.012 * ((e.size as f32) + 1.0).log10()).min(0.14);
+    let thickness = if is_sealed(e) { thickness.max(SEALED_MIN_T) } else { thickness };
     let height = 0.26 + 0.12 * hash01(&e.name, 1);
     let depth = 0.18 + 0.05 * hash01(&e.name, 2);
     Vec3::new(thickness, height, depth)
@@ -1343,8 +1356,9 @@ fn book_size(e: &FsEntry) -> Vec3 {
 /// Books laid out within one bookcase, in bookcase-local coordinates.
 struct UnitFill {
     kind: UnitKind,
-    /// Each with its centre, its size and, for a tape, which way it faces.
-    books: Vec<(FsEntry, Vec3, Vec3, Option<f32>)>,
+    /// Each with its centre, its size and, for a tape and for a sealed
+    /// book, which way it faces.
+    books: Vec<(FsEntry, Vec3, Vec3, Option<f32>, Option<f32>)>,
     face: usize,
     shelf: usize,
     cursor: f32,
@@ -1378,7 +1392,7 @@ impl UnitFill {
             let askew = (hash01(&entry.name, 7) - 0.5) * 0.012;
             let center = *bottom + Vec3::new(askew, *count as f32 * TAPE.y, 0.0);
             *count += 1;
-            self.books.push((entry.clone(), center, TAPE, Some(front)));
+            self.books.push((entry.clone(), center, TAPE, Some(front), None));
             return true;
         }
         let size = if tape { TAPE } else { book_size(entry) };
@@ -1408,7 +1422,8 @@ impl UnitFill {
             UnitKind::Wall => -self.kind.depth() / 2.0 + 0.03 + size.z / 2.0,
         };
         let center = Vec3::new(self.cursor + size.x / 2.0, y, z);
-        self.books.push((entry.clone(), center, size, tape.then_some(front)));
+        let sealed = (!tape && is_sealed(entry)).then_some(front);
+        self.books.push((entry.clone(), center, size, tape.then_some(front), sealed));
         self.cursor += size.x + if tape { 0.012 } else { 0.004 };
         self.stack = tape.then_some((center, 1));
         true
@@ -1672,12 +1687,13 @@ fn fill_slots(
     let mut next = 0;
 
     let mut finish = |fill: UnitFill, place: Place, label: Option<String>, books: &mut Vec<Book>| {
-        for (entry, c, size, tape) in fill.books {
+        for (entry, c, size, tape, sealed) in fill.books {
             books.push(Book {
                 entry,
                 place: Place { pos: place.apply(c), ..place },
                 size,
                 tape,
+                sealed,
             });
         }
         units.push(Unit {
@@ -3293,6 +3309,28 @@ pub mod tests {
                 let apart = a[0].place.pos - b[0].place.pos;
                 assert!(apart.xz().length() > TAPE.x || apart.y.abs() > 0.3);
             }
+        }
+    }
+
+    /// Files of secrets are sealed books, thick enough for their padlock;
+    /// other files, and templates of environment files, are not.
+    #[test]
+    fn secrets_are_sealed_books() {
+        let root = std::env::temp_dir().join(format!("fv3d-sealed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [".env", ".env.example", "id_rsa", "id_rsa.pub", "server.pem", "notes.txt"] {
+            std::fs::write(root.join(name), "x").unwrap();
+        }
+        let l = compute(&root, true, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(l.books.len(), 6);
+        let mut sealed: Vec<&str> = l.books.iter().filter(|b| b.sealed.is_some()).map(|b| b.entry.name.as_str()).collect();
+        sealed.sort();
+        assert_eq!(sealed, [".env", "id_rsa", "server.pem"]);
+        for b in l.books.iter().filter(|b| b.sealed.is_some()) {
+            assert!(b.size.x >= SEALED_MIN_T && b.tape.is_none());
+            assert_eq!(b.sealed, Some(1.0));
         }
     }
 

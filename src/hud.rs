@@ -81,6 +81,7 @@ const CONTROLS: &[&str] = &[
     "Walk through doorways to enter folders",
     "Backspace: back to parent room",
     "E / Click: read book or commit",
+    "Hold E: view a sealed book (secrets)",
     "Q: close book",
     "PgUp / PgDn: scroll book",
     "Space: pause / resume audio or video",
@@ -691,7 +692,9 @@ fn update_target_text(
             e.name,
             fsread::human_size(e.size),
             fsread::human_age(e.modified),
-            if fsread::is_image(&e.name) {
+            if fsread::is_secret(&e.name) {
+                "unseal"
+            } else if fsread::is_image(&e.name) {
                 "view"
             } else if fsread::is_video(&e.name) {
                 "play"
@@ -759,7 +762,11 @@ fn update_preview(
             if !title.0.starts_with(&*path.to_string_lossy()) {
                 scroll.0 = Vec2::ZERO;
             }
-            title.0 = format!("{}   [Q / E to close, PgUp / PgDn to scroll]", path.display());
+            title.0 = if content == fsread::SEALED_NOTICE {
+                format!("{}   [Q to close, hold E to view]", path.display())
+            } else {
+                format!("{}   [Q / E to close, PgUp / PgDn to scroll]", path.display())
+            };
             // Not shown for markdown, so no need to lay its text out twice.
             let text = if source.is_some() { "" } else { content.as_str() };
             if body.0 != text {

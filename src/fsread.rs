@@ -302,6 +302,27 @@ pub fn is_video(name: &str) -> bool {
     )
 }
 
+/// What the preview of a secret file says until it is unsealed.
+pub const SEALED_NOTICE: &str = "THIS MAY CONTAIN SENSITIVE INFO, HOLD E TO VIEW";
+
+/// Whether a file's name is that of one that usually holds secrets: an
+/// environment file, a private key or a certificate bundle. Templates of
+/// environment files (`.env.example`) are not.
+pub fn is_secret(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    if matches!(lower.as_str(), "id_rsa" | "id_dsa" | "id_ecdsa" | "id_ed25519") {
+        return true;
+    }
+    if lower == ".env" || lower.ends_with(".env") {
+        return true;
+    }
+    if let Some(rest) = lower.strip_prefix(".env.") {
+        return !matches!(rest, "example" | "sample" | "template" | "dist");
+    }
+    let ext = Path::new(&lower).extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    matches!(ext.as_str(), "pem" | "key" | "p12" | "pfx")
+}
+
 /// Audio files larger than this are not played.
 pub const MAX_AUDIO_BYTES: u64 = 512 * 1024 * 1024;
 

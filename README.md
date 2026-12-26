@@ -52,6 +52,8 @@ Starts in `DIRECTORY`, or the current directory if none is given. It is read-onl
 
 Click to capture the mouse, then walk with `WASD` through doorways to enter folders and press `E` to read a book. Press `H` for the full list of controls.
 
+Files that usually hold secrets (`.env`, `*.pem`, `*.key`, `id_rsa` and the like) are books clasped shut with a padlock; their contents are not read or shown until you open one and hold `E`.
+
 Videos are tapes on the shelves; playing one needs [`ffmpeg`](https://ffmpeg.org) to be installed (and on the `PATH`).
 
 ## Config

@@ -45,6 +45,7 @@ impl Plugin for PlayerPlugin {
                     hotkeys,
                     find_look_target,
                     interact,
+                    unseal,
                     highlight_target,
                 )
                     .chain()
@@ -337,6 +338,11 @@ fn interact(
     // What a unit of the engine room opens is a file in its process's folder.
     let opens = if item.kind == InteractKind::Process { entry.path.join("status") } else { entry.path.clone() };
     let already_open = preview.0.as_ref().is_some_and(|(p, _)| *p == opens);
+    // On a sealed book that is open, E is held to unseal it (see `unseal`)
+    // and so doesn't close it.
+    if already_open && keys.just_pressed(KeyCode::KeyE) && preview.0.as_ref().is_some_and(|(_, text)| text == fsread::SEALED_NOTICE) {
+        return;
+    }
     preview.0 = if already_open {
         None
     } else if item.kind == InteractKind::Commit {
@@ -346,6 +352,9 @@ fn interact(
         // it is open (see `fsread::is_live`).
         let text = fsread::preview(&opens);
         Some((opens, text))
+    } else if entry.kind == EntryKind::File && fsread::is_secret(&entry.name) {
+        // Not read until it is unsealed.
+        Some((entry.path.clone(), fsread::SEALED_NOTICE.into()))
     } else if entry.kind == EntryKind::File && fsread::is_image(&entry.name) {
         image.start(entry.path.clone());
         Some((entry.path.clone(), "loading image...".into()))
@@ -371,6 +380,24 @@ fn interact(
             "<special file (device, socket, pipe or broken link) - not read>".into(),
         ))
     };
+}
+
+/// How long E is held to unseal a file of secrets.
+const UNSEAL_HOLD: f32 = 0.6;
+
+/// Reads the sealed file in the preview once E has been held for a while.
+fn unseal(keys: Res<ButtonInput<KeyCode>>, time: Res<Time>, mut preview: ResMut<Preview>, mut held: Local<f32>) {
+    let sealed = preview.0.as_ref().filter(|(_, text)| text == fsread::SEALED_NOTICE).map(|(path, _)| path.clone());
+    let Some(path) = sealed.filter(|_| keys.pressed(KeyCode::KeyE)) else {
+        *held = 0.0;
+        return;
+    };
+    *held += time.delta_secs();
+    if *held >= UNSEAL_HOLD {
+        *held = 0.0;
+        let text = fsread::preview(&path);
+        preview.0 = Some((path, text));
+    }
 }
 
 fn highlight_target(mut gizmos: Gizmos, target: Res<LookTarget>, items: Query<&Interactable>) {
