@@ -86,6 +86,7 @@ const CONTROLS: &[&str] = &[
     "PgUp / PgDn: scroll book",
     "Space: pause / resume audio or video",
     "[ / ]: seek audio 5 s back / forward",
+    "[ / ]: turn the pages of a PDF",
     "J: toggle hidden files",
     "R: reload (folders and config file)",
     "Home: go to $HOME",

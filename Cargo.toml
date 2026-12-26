@@ -44,6 +44,10 @@ toml = { version = "1.2", default-features = false, features = ["std", "parse", 
 # Markdown parsing for book previews; the HUD lays the result out.
 pulldown-cmark = { version = "0.13.6", default-features = false }
 
+# Draws the pages of PDFs for their previews, with no need of a PDF library
+# on the system.
+hayro = "0.10"
+
 [profile.dev]
 opt-level = 1
 

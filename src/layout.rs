@@ -31,6 +31,9 @@
 //! among the books, in stacks of up to [`TAPE_STACK`] where there are
 //! several one after the other (see [`Book::tape`]).
 //!
+//! PDF files are not books either but untidy stacks of loose paper, lying
+//! flat on the shelves likewise (see [`Book::papers`]).
+//!
 //! Home directories (`/home/<user>`) get a fireplace on the east wall,
 //! which never has the stairwell.
 //!
@@ -664,6 +667,49 @@ pub struct Book {
     /// clasped shut with a padlock on its spine: which way along its own
     /// z axis (1 or -1) the spine faces, out of the bookcase.
     pub sealed: Option<f32>,
+    /// Set if it is no book but a PDF, an untidy stack of loose paper
+    /// lying flat (see [`paper_sheets`]): which way along its own z axis
+    /// (1 or -1) is out of the bookcase, where the reader stands.
+    pub papers: Option<f32>,
+}
+
+/// Size of a sheet of the paper PDFs are stacks of, lying flat: along the
+/// shelf, and from front to back.
+pub const SHEET: Vec2 = Vec2::new(0.28, 0.2);
+/// The room a stack takes up on the shelf, which its sheets, askew as
+/// they are, stay within: along the shelf, and from front to back.
+const PAPERS: Vec2 = Vec2::new(0.31, 0.225);
+/// The most a sheet is turned, in radians, and moved along the shelf and
+/// from front to back, out of line with the stack.
+const SHEET_TURN: f32 = 0.075;
+const SHEET_SLIP: Vec2 = Vec2::new(0.006, 0.002);
+
+/// Whether a file is shown as a stack of paper.
+fn is_papers(e: &FsEntry) -> bool {
+    e.kind == EntryKind::File && fsread::is_pdf(&e.name)
+}
+
+/// The room a PDF's stack of paper takes up: the larger the file, the
+/// higher.
+fn papers_size(e: &FsEntry) -> Vec3 {
+    let height = (0.012 + 0.012 * ((e.size as f32) + 1.0).log10()).min(0.12);
+    Vec3::new(PAPERS.x, height, PAPERS.y)
+}
+
+/// The wads of sheets a stack of paper (a book for which
+/// [`Book::papers`] is set) is made of, from the bottom up: for each its
+/// centre in the stack's frame, its thickness, and how far it is turned
+/// about the vertical, in radians. No two stacks are untidy the same way.
+pub fn paper_sheets(book: &Book) -> Vec<(Vec3, f32, f32)> {
+    let count = ((book.size.y / 0.009).round() as usize).clamp(3, 12);
+    let thick = book.size.y / count as f32;
+    (0..count)
+        .map(|i| {
+            let rand = |salt: u64| hash01(&book.entry.name, 20 + i as u64 * 3 + salt) * 2.0 - 1.0;
+            let at = Vec3::new(rand(0) * SHEET_SLIP.x, (i as f32 + 0.5) * thick - book.size.y / 2.0, rand(1) * SHEET_SLIP.y);
+            (at, thick, rand(2) * SHEET_TURN)
+        })
+        .collect()
 }
 
 /// Size of a video tape lying flat: along the shelf, its thickness, and
@@ -1356,9 +1402,9 @@ fn book_size(e: &FsEntry) -> Vec3 {
 /// Books laid out within one bookcase, in bookcase-local coordinates.
 struct UnitFill {
     kind: UnitKind,
-    /// Each with its centre, its size and, for a tape and for a sealed
-    /// book, which way it faces.
-    books: Vec<(FsEntry, Vec3, Vec3, Option<f32>, Option<f32>)>,
+    /// Each with its centre, its size and, for a tape, for a sealed book
+    /// and for a stack of paper, which way it faces.
+    books: Vec<(FsEntry, Vec3, Vec3, Option<f32>, Option<f32>, Option<f32>)>,
     face: usize,
     shelf: usize,
     cursor: f32,
@@ -1392,10 +1438,17 @@ impl UnitFill {
             let askew = (hash01(&entry.name, 7) - 0.5) * 0.012;
             let center = *bottom + Vec3::new(askew, *count as f32 * TAPE.y, 0.0);
             *count += 1;
-            self.books.push((entry.clone(), center, TAPE, Some(front), None));
+            self.books.push((entry.clone(), center, TAPE, Some(front), None, None));
             return true;
         }
-        let size = if tape { TAPE } else { book_size(entry) };
+        let papers = !tape && is_papers(entry);
+        let size = if tape {
+            TAPE
+        } else if papers {
+            papers_size(entry)
+        } else {
+            book_size(entry)
+        };
         let shelves = self.kind.shelves();
         loop {
             if self.face >= self.kind.faces() {
@@ -1422,9 +1475,9 @@ impl UnitFill {
             UnitKind::Wall => -self.kind.depth() / 2.0 + 0.03 + size.z / 2.0,
         };
         let center = Vec3::new(self.cursor + size.x / 2.0, y, z);
-        let sealed = (!tape && is_sealed(entry)).then_some(front);
-        self.books.push((entry.clone(), center, size, tape.then_some(front), sealed));
-        self.cursor += size.x + if tape { 0.012 } else { 0.004 };
+        let sealed = (!tape && !papers && is_sealed(entry)).then_some(front);
+        self.books.push((entry.clone(), center, size, tape.then_some(front), sealed, papers.then_some(front)));
+        self.cursor += size.x + if tape || papers { 0.012 } else { 0.004 };
         self.stack = tape.then_some((center, 1));
         true
     }
@@ -1687,13 +1740,14 @@ fn fill_slots(
     let mut next = 0;
 
     let mut finish = |fill: UnitFill, place: Place, label: Option<String>, books: &mut Vec<Book>| {
-        for (entry, c, size, tape, sealed) in fill.books {
+        for (entry, c, size, tape, sealed, papers) in fill.books {
             books.push(Book {
                 entry,
                 place: Place { pos: place.apply(c), ..place },
                 size,
                 tape,
                 sealed,
+                papers,
             });
         }
         units.push(Unit {
@@ -3331,6 +3385,66 @@ pub mod tests {
         for b in l.books.iter().filter(|b| b.sealed.is_some()) {
             assert!(b.size.x >= SEALED_MIN_T && b.tape.is_none());
             assert_eq!(b.sealed, Some(1.0));
+        }
+    }
+
+    /// PDFs are stacks of paper lying flat among the books, each on a
+    /// shelf and within its bookcase, its sheets askew but within the
+    /// room it has, and no two stacks alike.
+    #[test]
+    fn pdfs_are_untidy_stacks_of_paper() {
+        let root = std::env::temp_dir().join(format!("fv3d-papers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "x").unwrap();
+        for i in 0..9 {
+            std::fs::write(root.join(format!("b{i}.pdf")), vec![b'x'; 10usize.pow(i)]).unwrap();
+        }
+        std::fs::write(root.join("c.PDF"), "x").unwrap();
+        std::fs::write(root.join("d.txt"), "x").unwrap();
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(l.books.len(), 12);
+        let stacks: Vec<&Book> = l.books.iter().filter(|b| b.papers.is_some()).collect();
+        assert_eq!(stacks.len(), 10);
+        assert!(l.books.iter().filter(|b| b.papers.is_none()).all(|b| b.size.y > 0.2));
+        let mut turns = Vec::new();
+        for stack in &stacks {
+            assert!(fsread::is_pdf(&stack.entry.name) && stack.tape.is_none() && stack.sealed.is_none());
+            assert_eq!(stack.papers, Some(1.0));
+            let unit = l.units.iter().find(|u| u.place.to_local(stack.place.pos).xz().length() < UNIT_W / 2.0).unwrap();
+            let at = unit.place.to_local(stack.place.pos);
+            assert!(at.x.abs() + stack.size.x / 2.0 < UNIT_W / 2.0 && at.z.abs() + stack.size.z / 2.0 <= unit.kind.depth() / 2.0);
+            let bottom = stack.place.pos.y - stack.size.y / 2.0;
+            assert!(unit.kind.shelves().iter().any(|y| (bottom - y - BOARD_T / 2.0).abs() < 1e-3), "not on a shelf");
+            // The sheets: one on the other from the bottom of the stack
+            // to its top, every corner within its room.
+            let sheets = paper_sheets(stack);
+            assert!((3..=12).contains(&sheets.len()));
+            let mut y = -stack.size.y / 2.0;
+            for (center, thick, turn) in &sheets {
+                assert!((center.y - thick / 2.0 - y).abs() < 1e-4);
+                y += thick;
+                let (sin, cos) = turn.abs().sin_cos();
+                let reach = Vec2::new(SHEET.x * cos + SHEET.y * sin, SHEET.y * cos + SHEET.x * sin) / 2.0 + center.xz().abs();
+                assert!(reach.x <= stack.size.x / 2.0 && reach.y <= stack.size.z / 2.0, "{reach}");
+            }
+            assert!((y - stack.size.y / 2.0).abs() < 1e-4);
+            assert!(sheets.iter().any(|(_, _, turn)| turn.abs() > 0.01), "a tidy stack");
+            turns.push(sheets[0].2);
+        }
+        turns.sort_by(f32::total_cmp);
+        turns.dedup();
+        assert!(turns.len() > 5);
+        // The larger the file, the higher its stack.
+        let height = |name: &str| stacks.iter().find(|b| b.entry.name == name).unwrap().size.y;
+        assert!(height("b0.pdf") < height("b3.pdf") && height("b3.pdf") < height("b6.pdf"));
+        // Side by side, not in one another.
+        for (i, a) in stacks.iter().enumerate() {
+            for b in &stacks[..i] {
+                let apart = a.place.pos - b.place.pos;
+                assert!(apart.xz().length() > PAPERS.x || apart.y.abs() > 0.3);
+            }
         }
     }
 

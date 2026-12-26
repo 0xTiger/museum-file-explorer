@@ -302,6 +302,14 @@ pub fn is_video(name: &str) -> bool {
     )
 }
 
+/// PDF files larger than this are not shown.
+pub const MAX_PDF_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Whether a file name has the extension of a PDF.
+pub fn is_pdf(name: &str) -> bool {
+    Path::new(name).extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+}
+
 /// What the preview of a secret file says until it is unsealed.
 pub const SEALED_NOTICE: &str = "THIS MAY CONTAIN SENSITIVE INFO, HOLD E TO VIEW";
 

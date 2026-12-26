@@ -26,6 +26,7 @@ mod layout;
 mod markdown;
 mod noise;
 mod pcb;
+mod pdfview;
 mod pile;
 mod player;
 mod procfs;
@@ -67,6 +68,7 @@ fn main() {
             audioview::AudioViewPlugin,
             imageview::ImageViewPlugin,
             videoview::VideoViewPlugin,
+            pdfview::PdfViewPlugin,
             noise::NoisePlugin,
             debug::DebugPlugin,
         ))

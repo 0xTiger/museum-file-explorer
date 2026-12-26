@@ -240,7 +240,7 @@ fn decode(path: PathBuf) -> Result<Decoded, String> {
     })
 }
 
-fn poll_decode(
+pub fn poll_decode(
     mut view: ResMut<ImagePreview>,
     mut preview: ResMut<Preview>,
     mut images: ResMut<Assets<Image>>,

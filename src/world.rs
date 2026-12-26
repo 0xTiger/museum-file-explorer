@@ -2045,6 +2045,42 @@ fn spawn_room(
             ));
             continue;
         }
+        // A PDF: an untidy stack of paper, its sheets askew, the top one
+        // with a heading in the file's colour and lines of print.
+        if let Some(front) = book.papers {
+            let sheets = layout::paper_sheets(book);
+            let part = |sheet: &(Vec3, f32, f32), at: Vec3, size: Vec3| {
+                let turned = Quat::from_rotation_y(sheet.2);
+                let mut tf = book.place.transform();
+                tf.translation = book.place.apply(sheet.0 + turned * at);
+                tf.rotation *= turned;
+                tf.with_scale(size)
+            };
+            for (i, sheet) in sheets.iter().enumerate() {
+                // Whites that differ, so the wads can be told apart.
+                let shade = 0.84 + 0.16 * layout::hash01(&book.entry.name, 60 + i as u64);
+                let paper = Color::srgb(shade, shade * 0.985, shade * 0.94).to_linear().to_f32_array();
+                books.push((part(sheet, Vec3::ZERO, Vec3::new(layout::SHEET.x, sheet.1, layout::SHEET.y)), paper));
+            }
+            if let Some(top) = sheets.last() {
+                let (w, d) = (layout::SHEET.x, layout::SHEET.y);
+                let y = top.1 / 2.0;
+                let ink = Color::srgb(0.2, 0.2, 0.22).to_linear().to_f32_array();
+                // The head of the page is at the back, so it reads from
+                // in front of the bookcase.
+                books.push((
+                    part(top, Vec3::new(-front * w * 0.1, y, -front * d * 0.36), Vec3::new(w * 0.62, 0.0012, d * 0.07)),
+                    book_color(book_color_key(&book.entry)).to_linear().to_f32_array(),
+                ));
+                for line in 0..7 {
+                    // The last line of a paragraph is short.
+                    let len = if line % 4 == 3 { 0.45 } else { 0.82 };
+                    let z = -front * d * (0.22 - 0.095 * line as f32);
+                    books.push((part(top, Vec3::new(-w * (0.82 - len) / 2.0 * front, y, z), Vec3::new(w * len, 0.0012, d * 0.022)), ink));
+                }
+            }
+            continue;
+        }
         // A file of secrets: a book bound in dark leather, clasped shut by
         // brass straps, with a padlock hanging on the spine from the
         // middle one.
