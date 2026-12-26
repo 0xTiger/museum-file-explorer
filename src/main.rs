@@ -27,6 +27,7 @@ mod markdown;
 mod noise;
 mod pcb;
 mod pdfview;
+mod perf;
 mod pile;
 mod player;
 mod procfs;

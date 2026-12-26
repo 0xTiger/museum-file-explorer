@@ -86,6 +86,7 @@ use bevy::prelude::*;
 
 use crate::fsread::{self, EntryKind, FsEntry};
 use crate::gitlog;
+use crate::perf;
 use crate::pile::Heap;
 use crate::procfs;
 
@@ -1837,7 +1838,32 @@ pub fn compute(
     show_hidden: bool,
     always_show: &HashSet<PathBuf>,
 ) -> RoomLayout {
+    let timing = perf::span("lay out room");
+    timing.note(|| path.display().to_string());
+    let listed = perf::listed();
+    let l = compute_timed(path, show_hidden, always_show);
+    // A room whose layout isn't known yet is asked for every frame.
+    if !l.pending {
+        let now = perf::listed();
+        perf::log(|| {
+            format!(
+                "laid out {} in {:.2} ms: {} directories listed, {} entries read; {} doors, {} books, {} pictures",
+                path.display(),
+                timing.elapsed().as_secs_f64() * 1000.0,
+                now.0 - listed.0,
+                now.1 - listed.1,
+                l.doors.len(),
+                l.books.len(),
+                l.pictures.len(),
+            )
+        });
+    }
+    l
+}
+
+fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>) -> RoomLayout {
     if gitlog::is_log_room(path) {
+        let _timing = perf::span("history hall");
         return gitlog::layout(path);
     }
     let has_entrance = path.parent().is_some();
@@ -1852,10 +1878,13 @@ pub fn compute(
         Some(gitlog::Known::Failed) | None => None,
     };
 
+    let timing = perf::span("list the folder");
     let (entries, error) = match fsread::list_dir(path, show_hidden, always_show) {
         Ok(e) => (e, None),
         Err(e) => (Vec::new(), Some(e.to_string())),
     };
+    timing.note(|| format!("{} entries", entries.len()));
+    drop(timing);
 
     // The engine room: the folders of the processes are racks, which
     // come and go, not rooms (unless the way to where we started leads
@@ -1866,6 +1895,8 @@ pub fn compute(
     let mut rooms = Vec::new();
     let mut shelves = Vec::new();
     let mut files = Vec::new();
+    let timing = perf::span("list the subfolders and theirs (room or bookcase?)");
+    timing.note(|| format!("{} subfolders", entries.iter().filter(|e| e.kind == EntryKind::Dir).count()));
     for e in &entries {
         match e.kind {
             EntryKind::Dir if engine && procfs::pid_of(&e.name).is_some() && !always_show.contains(&e.path) => {
@@ -1881,6 +1912,7 @@ pub fn compute(
             _ => files.push(e.clone()),
         }
     }
+    drop(timing);
 
     // The README lies open on a plinth rather than standing on a shelf.
     let is_readme = |f: &FsEntry, exact: bool| {
@@ -1896,6 +1928,7 @@ pub fn compute(
     // Images hang on the walls as pictures, each the shape of its image:
     // those that are what their names say, as far as their headers tell.
     let mut pictures: Vec<(FsEntry, (u32, u32))> = Vec::new();
+    let timing = perf::span("read image headers");
     files.retain(|f| {
         let hangs = !engine
             && pictures.len() < MAX_PICTURES
@@ -1910,6 +1943,9 @@ pub fn compute(
             None => true,
         }
     });
+    timing.note(|| format!("{} pictures", pictures.len()));
+    drop(timing);
+    let _timing = perf::span("place everything");
 
     // Keep forced rooms (ancestors of the start directory) when truncating.
     let mut rooms_not_shown = 0;

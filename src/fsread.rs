@@ -79,6 +79,7 @@ pub fn list_dir(
             Some(read_entry(path, name))
         })
         .collect();
+    crate::perf::count_listing(entries.len());
 
     entries.sort_by(|a, b| {
         let rank = |e: &FsEntry| match e.kind {

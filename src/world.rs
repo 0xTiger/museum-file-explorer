@@ -65,6 +65,7 @@ use crate::fsread::{self, Device, EntryKind, FsEntry};
 use crate::gitlog;
 use crate::layout::{self, *};
 use crate::pcb;
+use crate::perf;
 use crate::player::{EYE_HEIGHT, Player};
 
 mod dust;
@@ -513,6 +514,7 @@ impl Explorer {
     }
 
     pub fn set_current(&mut self, path: PathBuf) {
+        perf::log(|| format!("entered {} (from {})", path.display(), self.current.display()));
         self.current = path;
     }
 }
@@ -809,6 +811,7 @@ fn refresh_known(
     mut seen: ResMut<SeenRooms>,
     time: Res<Time>,
 ) {
+    let timing = perf::span("refresh_known");
     let now = time.elapsed_secs();
     let pos = feet(&player);
     let explorer = &mut *explorer;
@@ -886,6 +889,7 @@ fn refresh_known(
             }
         }
     }
+    timing.note(|| format!("{} rooms known, {} laid out", places.len(), explorer.layouts.len()));
     explorer.places = places;
     explorer.dists = dists;
     explorer.portals = portals;
@@ -900,6 +904,7 @@ fn stream_rooms(
     shadows: Res<ShadowMaps>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    let timing = perf::span("stream_rooms");
     let explorer = &mut *explorer;
 
     // Despawn rooms that are no longer known, or everything after a reload.
@@ -923,6 +928,9 @@ fn stream_rooms(
             commands.entity(e).despawn();
         }
     }
+    if !gone.is_empty() {
+        perf::log(|| format!("despawned {} rooms{}", gone.len(), if despawn_all { " (all of them: a reload or a new layout)" } else { "" }));
+    }
 
     // Spawn the known rooms that are laid out, the nearest first.
     let mut candidates: Vec<(f32, &PathBuf)> = explorer
@@ -932,6 +940,8 @@ fn stream_rooms(
         .map(|(p, d)| (*d, p))
         .collect();
     candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let waiting = candidates.len();
+    timing.note(|| format!("{} despawned, {} waiting to be built, {} built", gone.len(), waiting, explorer.spawned.len()));
     let chosen: Vec<PathBuf> = candidates
         .into_iter()
         .take(SPAWNS_PER_FRAME)
@@ -942,7 +952,22 @@ fn stream_rooms(
         let layout = explorer.layout(&path);
         let place = explorer.places[&path];
         let slots = (explorer.alloc_slot(), explorer.alloc_slot());
+        let timing = perf::span("build room");
+        timing.note(|| path.display().to_string());
         let (s, maps) = spawn_room(&mut commands, &assets, &mut meshes, &layout, place, slots, &mut explorer.free_layers);
+        perf::log(|| {
+            format!(
+                "built {} in {:.2} ms: {} books, {} pictures, {} doors, {} floors, {} shadow maps",
+                path.display(),
+                timing.elapsed().as_secs_f64() * 1000.0,
+                layout.books.len(),
+                layout.pictures.len(),
+                layout.doors.len(),
+                layout.floors.max(1),
+                maps.len(),
+            )
+        });
+        drop(timing);
         explorer.spawned.insert(path, s);
         // Touching the buffer sends all of it to the GPU again: only when
         // there is something new in it.
@@ -979,6 +1004,7 @@ fn cull_rooms(
     mut clip: ResMut<ClipWindows>,
     mut buffers: ResMut<Assets<ShaderBuffer>>,
 ) {
+    let _timing = perf::span("cull_rooms");
     let debug = &mut *debug;
     debug.doorways.clear();
     let (camera, tf) = *camera;
@@ -1993,7 +2019,11 @@ fn spawn_room(
     free_layers: &mut Vec<u32>,
 ) -> (Spawned, Vec<(u32, Vec<u32>)>) {
     let floors = l.floors.max(1);
+    let timing = perf::span("lay the boxes out");
     let (b, lights) = build_room(assets, l, place, floors);
+    timing.note(|| format!("{} boxes", b.meshes.len() + b.corridor.len()));
+    drop(timing);
+    let timing = perf::span("merge into meshes");
 
     // Spawn everything under one root entity.
     let Builder {
@@ -2217,6 +2247,9 @@ fn spawn_room(
     // The spotlights' shadow maps, for as many of them as there are layers
     // left: the others shine through everything. Each map on a thread of
     // its own.
+    drop(timing);
+    let timing = perf::span("draw shadow maps");
+    timing.note(|| format!("{} spotlights", spots.len()));
     let layers: Vec<Option<u32>> = spots.iter().map(|_| free_layers.pop()).collect();
     let casters = casters.unwrap_or_default();
     let maps: Vec<(u32, Vec<u32>)> = std::thread::scope(|scope| {
@@ -2230,6 +2263,8 @@ fn spawn_room(
             .collect();
         drawing.into_iter().map(|(layer, map)| (layer, map.join().expect("drawing a shadow map failed"))).collect()
     });
+    drop(timing);
+    let _timing = perf::span("spawn fire, books to point at, labels");
     // The moving parts of the fire, each an entity of its own (see
     // `animate_fires`).
     commands.entity(meshes).with_children(|p| {

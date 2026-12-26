@@ -162,7 +162,16 @@ fn texture(rgba: image::RgbaImage, crisp: bool) -> Image {
 /// Reads and decodes the image at `path`, as a texture of at most `pixels`
 /// pixels either way (or as many frames, if it is animated).
 fn decode(path: PathBuf, pixels: u32) -> Option<Loaded> {
-    let bytes = fsread::read_limited(&path, fsread::MAX_IMAGE_BYTES).ok()?;
+    let started = std::time::Instant::now();
+    let loaded = decode_untimed(&path, pixels);
+    crate::perf::log(|| {
+        format!("decoded picture {} in {:.1} ms (in the background)", path.display(), started.elapsed().as_secs_f64() * 1000.0)
+    });
+    loaded
+}
+
+fn decode_untimed(path: &Path, pixels: u32) -> Option<Loaded> {
+    let bytes = fsread::read_limited(path, fsread::MAX_IMAGE_BYTES).ok()?;
     if image::guess_format(&bytes).ok() == Some(image::ImageFormat::Gif)
         && let Some(film) = decode_frames(&bytes, pixels.min(MAX_FRAME))
     {
@@ -210,6 +219,7 @@ pub(super) fn load(
     windows: Res<ClipWindows>,
     shadows: Res<ShadowMaps>,
 ) {
+    let _timing = crate::perf::span("pictures::load");
     loads.0.retain_mut(|(canvas, task)| {
         let Some(loaded) = block_on(poll_once(task)) else {
             return true;

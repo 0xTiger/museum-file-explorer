@@ -234,6 +234,7 @@ pub(super) fn run_engines(
     if rooms.is_empty() {
         return;
     }
+    let _timing = crate::perf::span("run_engines");
     procfs::want();
     let snapshot = procfs::latest();
     let now = time.elapsed_secs();

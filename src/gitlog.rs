@@ -510,7 +510,22 @@ fn git(repo: &Path, args: &[&str]) -> Option<String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000);
     }
-    let out = cmd.output().ok()?;
+    let started = std::time::Instant::now();
+    let out = cmd.output();
+    crate::perf::log(|| {
+        format!(
+            "git {} in {} took {:.1} ms{}",
+            args.iter().take(2).copied().collect::<Vec<_>>().join(" "),
+            repo.display(),
+            started.elapsed().as_secs_f64() * 1000.0,
+            // Threads started for git have no name; those of systems do.
+            match std::thread::current().name() {
+                None => " (in the background)".to_string(),
+                Some(name) => format!(" ON THREAD '{name}': may be holding a frame up"),
+            },
+        )
+    });
+    let out = out.ok()?;
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
