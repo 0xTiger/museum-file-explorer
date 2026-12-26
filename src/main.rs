@@ -29,6 +29,7 @@ mod pcb;
 mod pile;
 mod player;
 mod procfs;
+mod videoview;
 mod world;
 
 use std::path::PathBuf;
@@ -65,6 +66,7 @@ fn main() {
             hud::HudPlugin,
             audioview::AudioViewPlugin,
             imageview::ImageViewPlugin,
+            videoview::VideoViewPlugin,
             noise::NoisePlugin,
             debug::DebugPlugin,
         ))

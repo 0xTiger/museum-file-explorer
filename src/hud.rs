@@ -83,7 +83,7 @@ const CONTROLS: &[&str] = &[
     "E / Click: read book or commit",
     "Q: close book",
     "PgUp / PgDn: scroll book",
-    "Space: pause / resume audio",
+    "Space: pause / resume audio or video",
     "[ / ]: seek audio 5 s back / forward",
     "J: toggle hidden files",
     "R: reload (folders and config file)",
@@ -691,7 +691,13 @@ fn update_target_text(
             e.name,
             fsread::human_size(e.size),
             fsread::human_age(e.modified),
-            if fsread::is_image(&e.name) { "view" } else { "read" }
+            if fsread::is_image(&e.name) {
+                "view"
+            } else if fsread::is_video(&e.name) {
+                "play"
+            } else {
+                "read"
+            }
         ),
         _ if e.broken_link => format!(
             "{}\nbroken link -> {}\n[E] read",

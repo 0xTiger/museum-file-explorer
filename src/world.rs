@@ -2029,6 +2029,22 @@ fn spawn_room(
     let mut circuits = Vec::new();
     for book in l.books.iter().filter(|b| b.floor() < floors) {
         let tf = book.place.transform().with_scale(book.size);
+        // A video tape: a black cassette, with a label in the file's
+        // colour along the edge that faces out and a paper one on top.
+        if let Some(front) = book.tape {
+            let label = |at: Vec3, size: Vec3| book.place.transform().with_translation(book.place.apply(at)).with_scale(size);
+            let s = book.size;
+            books.push((tf, Color::srgb(0.012, 0.012, 0.014).to_linear().to_f32_array()));
+            books.push((
+                label(Vec3::Z * (front * s.z / 2.0), Vec3::new(s.x * 0.74, s.y * 0.62, 0.003)),
+                book_color(book_color_key(&book.entry)).to_linear().to_f32_array(),
+            ));
+            books.push((
+                label(Vec3::new(0.0, s.y / 2.0, front * s.z * 0.12), Vec3::new(s.x * 0.5, 0.002, s.z * 0.5)),
+                Color::srgb(0.85, 0.82, 0.72).to_linear().to_f32_array(),
+            ));
+            continue;
+        }
         // The random devices' books are meshes of their own, coloured by
         // their material, which changes hue over time.
         let entry = &book.entry;

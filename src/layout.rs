@@ -27,6 +27,10 @@
 //! with gaps to cross between facing doorways, and then along the walls of
 //! the galleries (see [`bookcase_slots`]).
 //!
+//! Video files are not books but video tapes, lying flat on the shelves
+//! among the books, in stacks of up to [`TAPE_STACK`] where there are
+//! several one after the other (see [`Book::tape`]).
+//!
 //! Home directories (`/home/<user>`) get a fireplace on the east wall,
 //! which never has the stairwell.
 //!
@@ -652,6 +656,21 @@ pub struct Book {
     pub place: Place,
     /// Full size, in its own frame.
     pub size: Vec3,
+    /// Set if it is no book but a video tape, lying flat: which way along
+    /// its own z axis (1 or -1) its labelled edge faces, out of the
+    /// bookcase.
+    pub tape: Option<f32>,
+}
+
+/// Size of a video tape lying flat: along the shelf, its thickness, and
+/// from front to back.
+pub const TAPE: Vec3 = Vec3::new(0.24, 0.032, 0.132);
+/// The most tapes in one stack.
+pub const TAPE_STACK: usize = 12;
+
+/// Whether a file is shown as a video tape.
+fn is_tape(e: &FsEntry) -> bool {
+    e.kind == EntryKind::File && fsread::is_video(&e.name)
 }
 
 /// An image file, hung as a framed picture: on the wall, or on a stand.
@@ -1324,10 +1343,14 @@ fn book_size(e: &FsEntry) -> Vec3 {
 /// Books laid out within one bookcase, in bookcase-local coordinates.
 struct UnitFill {
     kind: UnitKind,
-    books: Vec<(FsEntry, Vec3, Vec3)>,
+    /// Each with its centre, its size and, for a tape, which way it faces.
+    books: Vec<(FsEntry, Vec3, Vec3, Option<f32>)>,
     face: usize,
     shelf: usize,
     cursor: f32,
+    /// If the last thing put on the shelf was a tape: where the bottom
+    /// tape of its stack is, and how many are in the stack.
+    stack: Option<(Vec3, usize)>,
 }
 
 impl UnitFill {
@@ -1338,12 +1361,27 @@ impl UnitFill {
             face: 0,
             shelf: 0,
             cursor: -BOOK_SPAN,
+            stack: None,
         }
     }
 
     /// Tries to place a book; returns false when the bookcase is full.
     fn push(&mut self, entry: &FsEntry) -> bool {
-        let size = book_size(entry);
+        let tape = is_tape(entry);
+        // Out of the bookcase, on the face being filled.
+        let front = if self.face == 0 { 1.0 } else { -1.0 };
+        // A tape goes on top of the tape before it, a little askew, until
+        // the stack is high enough.
+        if let (true, Some((bottom, count))) = (tape, &mut self.stack)
+            && *count < TAPE_STACK
+        {
+            let askew = (hash01(&entry.name, 7) - 0.5) * 0.012;
+            let center = *bottom + Vec3::new(askew, *count as f32 * TAPE.y, 0.0);
+            *count += 1;
+            self.books.push((entry.clone(), center, TAPE, Some(front)));
+            return true;
+        }
+        let size = if tape { TAPE } else { book_size(entry) };
         let shelves = self.kind.shelves();
         loop {
             if self.face >= self.kind.faces() {
@@ -1370,8 +1408,9 @@ impl UnitFill {
             UnitKind::Wall => -self.kind.depth() / 2.0 + 0.03 + size.z / 2.0,
         };
         let center = Vec3::new(self.cursor + size.x / 2.0, y, z);
-        self.books.push((entry.clone(), center, size));
-        self.cursor += size.x + 0.004;
+        self.books.push((entry.clone(), center, size, tape.then_some(front)));
+        self.cursor += size.x + if tape { 0.012 } else { 0.004 };
+        self.stack = tape.then_some((center, 1));
         true
     }
 }
@@ -1633,11 +1672,12 @@ fn fill_slots(
     let mut next = 0;
 
     let mut finish = |fill: UnitFill, place: Place, label: Option<String>, books: &mut Vec<Book>| {
-        for (entry, c, size) in fill.books {
+        for (entry, c, size, tape) in fill.books {
             books.push(Book {
                 entry,
                 place: Place { pos: place.apply(c), ..place },
                 size,
+                tape,
             });
         }
         units.push(Unit {
@@ -3199,6 +3239,61 @@ pub mod tests {
         assert!(l.books.iter().any(|b| b.entry.name == "fake.png"));
         assert_eq!(l.doors.iter().map(|d| d.entry.name.as_str()).collect::<Vec<_>>(), ["icons"]);
         assert_eq!(l.shelf_dirs, 1);
+    }
+
+    /// Videos are tapes lying flat among the books, stacked where several
+    /// follow one another, each stack on a shelf and within its bookcase.
+    #[test]
+    fn videos_are_stacks_of_tapes() {
+        let root = std::env::temp_dir().join(format!("fv3d-tapes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            std::fs::write(root.join(format!("a{i}.txt")), "x").unwrap();
+        }
+        for i in 0..30 {
+            std::fs::write(root.join(format!("b{i:02}.mp4")), "x").unwrap();
+        }
+        std::fs::write(root.join("c.txt"), "x").unwrap();
+        std::fs::write(root.join("d.MKV"), "x").unwrap();
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(l.books.len(), 37);
+        let tapes: Vec<&Book> = l.books.iter().filter(|b| b.tape.is_some()).collect();
+        assert_eq!(tapes.len(), 31);
+        assert!(tapes.iter().all(|b| b.size == TAPE && fsread::is_video(&b.entry.name)));
+        assert!(l.books.iter().filter(|b| b.tape.is_none()).all(|b| b.size.y > 0.2));
+        // Stacks: tapes in the same place on a shelf, one on the other.
+        let mut stacks: Vec<Vec<&Book>> = Vec::new();
+        for tape in tapes {
+            match stacks.last_mut() {
+                Some(stack) if (stack[0].place.pos - tape.place.pos).xz().length() < 0.01 => stack.push(tape),
+                _ => stacks.push(vec![tape]),
+            }
+        }
+        assert_eq!(stacks.iter().map(Vec::len).collect::<Vec<_>>(), [12, 12, 6, 1]);
+        for stack in &stacks {
+            let unit = l.units.iter().find(|u| u.place.to_local(stack[0].place.pos).xz().length() < UNIT_W / 2.0).unwrap();
+            for (i, tape) in stack.iter().enumerate() {
+                let at = unit.place.to_local(tape.place.pos);
+                assert!(at.x.abs() + TAPE.x / 2.0 < UNIT_W / 2.0 && at.z.abs() + TAPE.z / 2.0 <= unit.kind.depth() / 2.0);
+                assert!((tape.place.pos.y - stack[0].place.pos.y - i as f32 * TAPE.y).abs() < 1e-4);
+                // Facing out of the bookcase.
+                assert_eq!(tape.tape, Some(1.0));
+            }
+            // On a shelf, and under the next one up.
+            let bottom = stack[0].place.pos.y - TAPE.y / 2.0;
+            let top = bottom + stack.len() as f32 * TAPE.y;
+            let shelf = unit.kind.shelves().iter().find(|y| (bottom - *y - BOARD_T / 2.0).abs() < 1e-3).expect("not on a shelf");
+            assert!(top < shelf + 0.5 - BOARD_T);
+        }
+        // Different stacks don't overlap.
+        for (i, a) in stacks.iter().enumerate() {
+            for b in &stacks[..i] {
+                let apart = a[0].place.pos - b[0].place.pos;
+                assert!(apart.xz().length() > TAPE.x || apart.y.abs() > 0.3);
+            }
+        }
     }
 
     /// The corners of a bookcase's footprint and its middle.

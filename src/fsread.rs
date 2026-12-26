@@ -289,6 +289,19 @@ pub fn image_size(path: &Path) -> Option<(u32, u32)> {
     image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.into_dimensions().ok()
 }
 
+/// Whether a file name has the extension of a video, which `ffmpeg` is
+/// asked to show.
+pub fn is_video(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(
+        ext.as_str(),
+        "mp4" | "m4v" | "mkv" | "webm" | "mov" | "avi" | "mpg" | "mpeg" | "wmv" | "flv" | "ogv" | "3gp"
+    )
+}
+
 /// Audio files larger than this are not played.
 pub const MAX_AUDIO_BYTES: u64 = 512 * 1024 * 1024;
 

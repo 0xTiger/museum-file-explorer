@@ -52,6 +52,8 @@ Starts in `DIRECTORY`, or the current directory if none is given. It is read-onl
 
 Click to capture the mouse, then walk with `WASD` through doorways to enter folders and press `E` to read a book. Press `H` for the full list of controls.
 
+Videos are tapes on the shelves; playing one needs [`ffmpeg`](https://ffmpeg.org) to be installed (and on the `PATH`).
+
 ## Config
 
 Settings are kept in `config.toml`. The file is created the first time you toggle hidden files with `J`; you can also create it yourself. Press `H` to see its path and current contents, and `R` to reload it after editing.

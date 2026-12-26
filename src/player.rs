@@ -11,6 +11,7 @@ use crate::fsread::{self, EntryKind};
 use crate::gitlog;
 use crate::audioview::AudioPreview;
 use crate::imageview::ImagePreview;
+use crate::videoview::VideoPreview;
 use crate::layout::{CORRIDOR_LEN, Place};
 use crate::world::{Explorer, Ground, InteractKind, Interactable, Nearby, RoomGeom, Solids, VisibleRooms, entrance_pose};
 
@@ -319,6 +320,7 @@ fn interact(
     mut preview: ResMut<Preview>,
     mut image: ResMut<ImagePreview>,
     mut audio: ResMut<AudioPreview>,
+    mut video: ResMut<VideoPreview>,
 ) {
     // The click that captures the mouse should not also open a book.
     let clicked = mouse.just_pressed(MouseButton::Left) && cursor.grab_mode != CursorGrabMode::None;
@@ -347,6 +349,11 @@ fn interact(
     } else if entry.kind == EntryKind::File && fsread::is_image(&entry.name) {
         image.start(entry.path.clone());
         Some((entry.path.clone(), "loading image...".into()))
+    } else if entry.kind == EntryKind::File && fsread::is_video(&entry.name) {
+        // The picture, and what there is of sound that can be played.
+        video.start(entry.path.clone());
+        audio.start_quiet(entry.path.clone());
+        Some((entry.path.clone(), "loading video...".into()))
     } else if entry.kind == EntryKind::File && fsread::is_audio(&entry.name) {
         audio.start(entry.path.clone());
         Some((entry.path.clone(), "loading audio...".into()))

@@ -35,11 +35,15 @@ impl Plugin for AudioViewPlugin {
             Update,
             (poll_tasks, control, describe)
                 .chain()
+                .in_set(AudioViewSystems)
                 .after(crate::player::PlayerSystems)
                 .before(crate::hud::HudSystems),
         );
     }
 }
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct AudioViewSystems;
 
 #[derive(Resource, Default)]
 pub struct AudioPreview {
@@ -57,6 +61,13 @@ pub struct AudioPreview {
     pub wave: Option<Handle<Image>>,
     /// How far playback is through the file, 0 to 1.
     pub progress: f32,
+    /// How far it is in seconds, while it is playing (or paused), not
+    /// when it has finished: what a video's picture keeps time with.
+    /// Sound that can't be played after all has finished at once.
+    pub position: Option<f32>,
+    /// Set if the file is a video, whose sound may well not be playable:
+    /// then nothing is said about that.
+    quiet: bool,
 }
 
 impl AudioPreview {
@@ -66,6 +77,23 @@ impl AudioPreview {
         let p = path.clone();
         self.path = Some(path);
         self.loading = Some(AsyncComputeTaskPool::get().spawn(async move { load(p) }));
+    }
+
+    /// Starts loading the sound of the video at `path`, likewise. If it
+    /// has none that can be played, there is none, and no complaint.
+    pub fn start_quiet(&mut self, path: PathBuf) {
+        self.start(path);
+        self.quiet = true;
+    }
+
+    /// Whether the file has sound that can be played, as far as is known.
+    pub fn has_sound(&self) -> bool {
+        self.info.is_some()
+    }
+
+    /// Whether it isn't known yet if the file can be played.
+    pub fn loading(&self) -> bool {
+        self.loading.is_some()
     }
 
     fn clear(&mut self) {
@@ -277,6 +305,7 @@ fn poll_tasks(
                 view.player = Some(spawn_player(&mut commands, handle.clone()));
                 view.source = Some(handle);
             }
+            Err(_) if view.quiet => {}
             Err(e) => {
                 if let Some((_, text)) = preview.0.as_mut() {
                     *text = format!("<cannot play audio: {e}>");
@@ -361,6 +390,10 @@ fn describe(mut view: ResMut<AudioPreview>, mut preview: ResMut<Preview>, sinks:
     };
     if view.progress != progress {
         view.progress = progress;
+    }
+    let position = sink.filter(|_| !finished).map(|_| pos.as_secs_f32());
+    if view.position != position {
+        view.position = position;
     }
 
     let state = match sink {

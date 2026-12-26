@@ -54,9 +54,10 @@ opt-level = 3
 # X11 and Vulkan libraries are loaded at runtime, so they are listed by hand.
 # libwayland-client is only loaded on Wayland desktops (see winit above), and
 # a Vulkan driver (Mesa's or NVIDIA's) is what actually draws, so both are
-# recommended rather than required.
+# recommended rather than required. So is ffmpeg, which is run (as a program)
+# to show videos.
 [package.metadata.deb]
 maintainer = "0xTiger"
 section = "utils"
 depends = "$auto, libvulkan1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxkbcommon0, libxkbcommon-x11-0"
-recommends = "libwayland-client0, mesa-vulkan-drivers | vulkan-icd"
+recommends = "libwayland-client0, mesa-vulkan-drivers | vulkan-icd, ffmpeg"
