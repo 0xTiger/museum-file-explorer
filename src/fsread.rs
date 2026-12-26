@@ -67,20 +67,14 @@ pub fn list_dir(
     show_hidden: bool,
     always_show: &HashSet<PathBuf>,
 ) -> io::Result<Vec<FsEntry>> {
-    let mut entries: Vec<FsEntry> = read_dir(dir)?
-        .filter_map(|e| e.ok())
-        .filter_map(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let path = e.path();
-            let hidden = name.starts_with('.');
-            if hidden && !show_hidden && !always_show.contains(&path) {
-                return None;
-            }
-            Some(read_entry(path, name))
-        })
-        .collect();
-    crate::perf::count_listing(entries.len());
+    let mut entries: Vec<FsEntry> = scan_dir(dir, show_hidden, always_show)?.map(Listed::read).collect();
+    sort_entries(&mut entries);
+    Ok(entries)
+}
 
+/// Sorts entries as [`list_dir`] gives them: directories first, then
+/// files, both case-insensitively by name.
+pub fn sort_entries(entries: &mut [FsEntry]) {
     entries.sort_by(|a, b| {
         let rank = |e: &FsEntry| match e.kind {
             EntryKind::Dir => 0,
@@ -91,14 +85,60 @@ pub fn list_dir(
             .cmp(&rank(b))
             .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
-    Ok(entries)
+}
+
+/// An entry of a directory as its listing alone gives it: no more is known
+/// of it than its name and whether it is a directory, which costs nothing
+/// to find out (but for a symlink). The rest takes reading its metadata
+/// (see [`Listed::read`]), which for many entries is what takes the time.
+pub struct Listed {
+    pub name: String,
+    pub path: PathBuf,
+    /// A directory, or a symlink to one.
+    pub is_dir: bool,
+}
+
+impl Listed {
+    /// All there is to know of the entry, from its metadata.
+    pub fn read(self) -> FsEntry {
+        crate::perf::count_entries(1);
+        read_entry(self.path, self.name)
+    }
+}
+
+/// The entries of a directory, in no order, without reading their metadata.
+/// Hidden entries are skipped as in [`list_dir`]. The entries are read as
+/// they are asked for, so stopping early saves reading the rest.
+pub fn scan_dir<'a>(
+    dir: &Path,
+    show_hidden: bool,
+    always_show: &'a HashSet<PathBuf>,
+) -> io::Result<impl Iterator<Item = Listed> + 'a> {
+    let entries = read_dir(dir)?;
+    crate::perf::count_listing(0);
+    Ok(entries.filter_map(|e| e.ok()).filter_map(move |e| {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let path = e.path();
+        let hidden = name.starts_with('.');
+        if hidden && !show_hidden && !always_show.contains(&path) {
+            return None;
+        }
+        // The listing says what kind of entry it is, except where a symlink
+        // leads, or on filesystems that don't say: only then is it looked up.
+        let is_dir = match e.file_type() {
+            Ok(t) if !t.is_symlink() => t.is_dir(),
+            _ => fs::metadata(&path).is_ok_and(|m| m.is_dir()),
+        };
+        Some(Listed { name, path, is_dir })
+    }))
 }
 
 fn read_entry(path: PathBuf, name: String) -> FsEntry {
     let link_meta = fs::symlink_metadata(&path).ok();
     let is_symlink = link_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
-    // Follow symlinks for the target's type and size; fall back to the link itself.
-    let target_meta = fs::metadata(&path).ok();
+    // Follow symlinks for the target's type and size; fall back to the link
+    // itself. What isn't a symlink is its own target: no need to ask twice.
+    let target_meta = if is_symlink { fs::metadata(&path).ok() } else { link_meta.clone() };
     let broken_link = is_symlink && target_meta.is_none();
     let meta = target_meta.or(link_meta);
 

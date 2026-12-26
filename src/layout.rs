@@ -1789,48 +1789,61 @@ enum Child {
 fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> Child {
     let mut e = e.clone();
     // Unreadable directories become doorways with a locked door.
-    let Ok(children) = fsread::list_dir(&e.path, show_hidden, always_show) else {
+    // Only the names of what is in the folder, and which of them are
+    // folders, are needed to tell a room from a bookcase: the metadata of
+    // the files is read once they are known to be books.
+    let Ok(children) = fsread::scan_dir(&e.path, show_hidden, always_show) else {
         return Child::Room(e);
     };
+    let children: Vec<fsread::Listed> = children.collect();
     e.child_count = Some(children.len());
     if always_show.contains(&e.path) {
         return Child::Room(e);
     }
 
-    let mut top_files = Vec::new();
+    let (mut dirs, top_files): (Vec<_>, Vec<_>) = children.into_iter().partition(|c| c.is_dir);
+    // Pictures want walls to hang on.
+    if top_files.len() > SHELF_DIR_MAX_FILES || top_files.iter().any(|c| fsread::is_image(&c.name)) {
+        return Child::Room(e);
+    }
+    // One level of subfolders is fine, as long as they hold only files.
+    // Each is read only until it is known not to do: no further than the
+    // first folder or picture in it, or the file that is one too many.
+    dirs.sort_by_key(|c| c.name.to_lowercase());
+    let mut files = top_files.len();
     let mut sub_files = Vec::new();
-    for c in &children {
-        if top_files.len() + sub_files.len() > SHELF_DIR_MAX_FILES {
-            return Child::Room(e);
-        }
-        if c.kind != EntryKind::Dir {
-            // Pictures want walls to hang on.
-            if fsread::is_image(&c.name) {
-                return Child::Room(e);
-            }
-            top_files.push(c.clone());
-            continue;
-        }
-        // One level of subfolders is fine, as long as they hold only files.
+    for c in dirs {
         if always_show.contains(&c.path) {
             return Child::Room(e);
         }
-        let Ok(sub) = fsread::list_dir(&c.path, show_hidden, always_show) else {
+        let Ok(sub) = fsread::scan_dir(&c.path, show_hidden, always_show) else {
             return Child::Room(e);
         };
-        if sub.iter().any(|s| s.kind == EntryKind::Dir || fsread::is_image(&s.name)) {
-            return Child::Room(e);
+        let mut found = Vec::new();
+        for s in sub {
+            files += 1;
+            if s.is_dir || fsread::is_image(&s.name) || files > SHELF_DIR_MAX_FILES {
+                return Child::Room(e);
+            }
+            found.push(s);
         }
-        sub_files.extend(sub.into_iter().map(|mut s| {
-            s.name = format!("{}/{}", c.name, s.name);
+        sub_files.push((c.name, found));
+    }
+
+    // A bookcase: now the files are read, and put in order.
+    let read = |files: Vec<fsread::Listed>| {
+        let mut files: Vec<FsEntry> = files.into_iter().map(fsread::Listed::read).collect();
+        fsread::sort_entries(&mut files);
+        files
+    };
+    let mut books = read(top_files);
+    for (dir, files) in sub_files {
+        books.extend(read(files).into_iter().map(|mut s| {
+            s.name = format!("{dir}/{}", s.name);
             s
         }));
     }
-    if top_files.len() + sub_files.len() > SHELF_DIR_MAX_FILES {
-        return Child::Room(e);
-    }
-    top_files.extend(sub_files);
-    Child::Shelf(e, top_files)
+    Child::Shelf(e, books)
 }
 
 pub fn compute(
@@ -2515,6 +2528,66 @@ pub fn book_color(key: (u16, u8)) -> Color {
 pub mod tests {
     use super::*;
     use std::f32::consts::PI;
+
+    /// A folder is a bookcase if it holds few files and no pictures, in
+    /// itself and one level down, and a room otherwise; a bookcase's books
+    /// are its own files and then its folders', each lot by name, and are
+    /// read (their sizes known) though the rooms' never were.
+    #[test]
+    fn folders_are_told_into_rooms_and_bookcases() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("fv3d-classify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let file = |p: &str, bytes: usize| {
+            let path = root.join(p);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, vec![0u8; bytes]).unwrap();
+        };
+        file("shelf/b.txt", 2);
+        file("shelf/A.txt", 1);
+        file("shelf/.hidden", 9);
+        file("shelf/sub/z.txt", 3);
+        file("shelf/sub/y.txt", 4);
+        file("shelf/Other/x.txt", 5);
+        fs::create_dir_all(root.join("empty")).unwrap();
+        file("deep/sub/deeper/a.txt", 1);
+        file("picture/a.png", 1);
+        file("picture-below/sub/a.jpg", 1);
+        for i in 0..=SHELF_DIR_MAX_FILES {
+            file(&format!("many/{i}"), 0);
+            file(&format!("many-below/{}/{i}", i % 3), 0);
+        }
+        for i in 0..SHELF_DIR_MAX_FILES {
+            file(&format!("just-enough/{}/{i}", i % 2), 0);
+        }
+
+        let always = HashSet::new();
+        let told = |name: &str, always: &HashSet<PathBuf>| {
+            let entries = fsread::list_dir(&root, false, always).unwrap();
+            classify(entries.iter().find(|e| e.name == name).unwrap(), false, always)
+        };
+        for room in ["deep", "picture", "picture-below", "many", "many-below"] {
+            assert!(matches!(told(room, &always), Child::Room(_)), "{room}");
+        }
+        let Child::Room(many) = told("many", &always) else { unreachable!() };
+        assert_eq!(many.child_count, Some(SHELF_DIR_MAX_FILES + 1));
+        let Child::Shelf(dir, books) = told("shelf", &always) else { panic!("shelf is a room") };
+        assert_eq!(dir.child_count, Some(4));
+        let names: Vec<&str> = books.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["A.txt", "b.txt", "Other/x.txt", "sub/y.txt", "sub/z.txt"]);
+        let sizes: Vec<u64> = books.iter().map(|b| b.size).collect();
+        assert_eq!(sizes, [1, 2, 5, 4, 3]);
+        assert!(books.iter().all(|b| b.kind == EntryKind::File && b.modified.is_some()));
+        assert!(matches!(told("empty", &always), Child::Shelf(_, books) if books.is_empty()));
+        assert!(matches!(told("just-enough", &always), Child::Shelf(_, books) if books.len() == SHELF_DIR_MAX_FILES));
+        // A folder on the way to where we started is a room whatever is in
+        // it, and so is the folder it is in.
+        for forced in ["shelf", "shelf/sub"] {
+            let always = HashSet::from([root.join(forced)]);
+            assert!(matches!(told("shelf", &always), Child::Room(_)), "{forced}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn overlaps(a: &Aabb, b: &Aabb) -> bool {
         let eps = 1e-3;

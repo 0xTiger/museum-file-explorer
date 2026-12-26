@@ -98,9 +98,15 @@ pub fn log(text: impl FnOnce() -> String) {
     }
 }
 
-/// Notes that a directory with `entries` entries was listed.
+/// Notes that a directory was listed, and the metadata of `entries` of
+/// its entries read.
 pub fn count_listing(entries: usize) {
     DIRS.fetch_add(1, Ordering::Relaxed);
+    count_entries(entries);
+}
+
+/// Notes that the metadata of `entries` entries was read.
+pub fn count_entries(entries: usize) {
     ENTRIES.fetch_add(entries as u64, Ordering::Relaxed);
 }
 
