@@ -64,12 +64,20 @@ Settings are kept in `config.toml`. The file is created the first time you toggl
 
 ```toml
 exclude = ["~/secrets", "/mnt/backup"]
+fov = 75
+mouse_sensitivity = 1.0
 show_hidden = false
+vsync = true
 ```
 
 | Key           | Default | Meaning |
 | ------------- | ------- | ------- |
 | `show_hidden` | `false` | Whether hidden files and folders (names starting with `.`) are shown. Toggling with `J` saves the new value here. |
 | `exclude`     | `[]`    | Folders that are never read. Each shows as a locked door, like a folder you have no permission to read, and nothing inside it is read either. Paths must be absolute or start with `~` (your home directory); relative paths are ignored and wildcards are not supported. |
+| `mouse_sensitivity` | `1.0` | How fast the mouse turns the view, as a multiple of the default: `2.0` is twice as fast, `0.5` half. Must be above 0. |
+| `fov`         | `75`    | Vertical field of view in degrees, from 30 to 120. |
+| `vsync`       | `true`  | Whether frames wait for the display's refresh. `false` uncaps the frame rate, which may tear. |
+
+A value that is not valid is ignored, and the help (`H`) says which.
 
 Comments in the file are lost when the app rewrites it.

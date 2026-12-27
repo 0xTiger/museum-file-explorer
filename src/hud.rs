@@ -868,22 +868,51 @@ fn toggle_help(
     }
 }
 
-/// Shows the config file in the help: its path and its contents.
-fn update_config_text(config: Res<Config>, mut text: Single<&mut Text, With<ConfigText>>) {
+/// What is wrong with the config file, and the lines of it that are.
+const ERROR_COLOR: Color = Color::srgb(1.0, 0.4, 0.4);
+
+/// Shows the config file in the help: its path and its contents, with
+/// what is wrong with it, and the values that can't be used, in red.
+fn update_config_text(mut commands: Commands, config: Res<Config>, text: Single<(Entity, &TextFont, &TextColor), With<ConfigText>>) {
     if !config.is_changed() {
         return;
     }
-    let mut lines = match &config.path {
-        Some(path) => path.display().to_string(),
-        None => "(no config folder found: settings are not saved)".into(),
+    let (entity, font, color) = *text;
+    // Runs of one colour.
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    let mut push = |line: &str, wrong: bool| match runs.last_mut() {
+        Some((run, was)) if *was == wrong => {
+            run.push('\n');
+            run.push_str(line);
+        }
+        _ => {
+            let lead = if runs.is_empty() { "" } else { "\n" };
+            runs.push((format!("{lead}{line}"), wrong));
+        }
     };
+    match &config.path {
+        Some(path) => push(&path.display().to_string(), false),
+        None => push("(no config folder found: settings are not saved)", false),
+    }
     if config.path.is_some() && !config.saved {
-        lines += "\n(not written yet; these are the defaults)";
+        push("(not written yet; these are the defaults)", false);
     }
     if let Some(err) = &config.error {
-        lines += &format!("\n({err})");
+        push(&format!("({err})"), true);
     }
-    lines += "\n\n";
-    lines += config.contents.trim_end();
-    text.0 = lines;
+    for (_, message) in &config.invalid {
+        push(&format!("({message}; ignored)"), true);
+    }
+    push("", false);
+    let lines = config.marked_lines();
+    let end = lines.iter().rposition(|(line, _)| !line.trim().is_empty()).map_or(0, |i| i + 1);
+    for (line, wrong) in &lines[..end] {
+        push(line, *wrong);
+    }
+    commands.entity(entity).despawn_related::<Children>().with_children(|p| {
+        for (run, wrong) in runs {
+            let color = if wrong { ERROR_COLOR } else { color.0 };
+            p.spawn((TextSpan::new(run), font.clone(), TextColor(color)));
+        }
+    });
 }

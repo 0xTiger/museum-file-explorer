@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use bevy::input::mouse::AccumulatedMouseMotion;
 use bevy::prelude::*;
-use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
+use bevy::window::{CursorGrabMode, CursorOptions, PresentMode, PrimaryWindow};
 
+use crate::config::Config;
 use crate::fsread::{self, EntryKind};
 use crate::gitlog;
 use crate::audioview::AudioPreview;
@@ -27,6 +28,8 @@ const SPRINT_MULT: f32 = 2.0;
 /// Longest single movement step; well under half the thinnest solid's
 /// width plus the player's diameter (a 0.1 railing: (0.1 + 0.6) / 2).
 const MAX_SUBSTEP: f32 = 0.1;
+/// Radians turned per unit the mouse moves, at the config file's
+/// `mouse_sensitivity` of 1.
 const MOUSE_SENSITIVITY: f32 = 0.0025;
 const REACH: f32 = 6.0;
 
@@ -37,6 +40,8 @@ impl Plugin for PlayerPlugin {
         app.init_resource::<LookTarget>()
             .init_resource::<Preview>()
             .add_systems(Startup, spawn_player)
+            // Also the first time, and after a reload (see `hotkeys`).
+            .add_systems(Update, apply_config.run_if(resource_changed::<Config>))
             .add_systems(
                 Update,
                 (
@@ -82,13 +87,13 @@ pub struct LookTarget(pub Option<Entity>);
 #[derive(Resource, Default)]
 pub struct Preview(pub Option<(PathBuf, String)>);
 
-fn spawn_player(mut commands: Commands) {
+fn spawn_player(mut commands: Commands, config: Res<Config>) {
     let (pos, yaw) = entrance_pose(Place::IDENTITY);
     commands.spawn((
         Player { yaw, pitch: 0.0 },
         Camera3d::default(),
         Projection::Perspective(PerspectiveProjection {
-            fov: 75f32.to_radians(),
+            fov: config.fov.to_radians(),
             ..default()
         }),
         Transform::from_translation(pos).with_rotation(Quat::from_rotation_y(yaw)),
@@ -110,8 +115,30 @@ fn cursor_grab(
     }
 }
 
+/// Puts the config file's field of view and vsync into effect.
+fn apply_config(
+    config: Res<Config>,
+    mut projection: Single<&mut Projection, With<Player>>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+) {
+    if let Projection::Perspective(p) = &mut **projection {
+        p.fov = config.fov.to_radians();
+    }
+    // Only if it differs: setting it has the surface made again.
+    let mode = present_mode(config.vsync);
+    if window.present_mode != mode {
+        window.present_mode = mode;
+    }
+}
+
+/// How frames are presented with vsync on or off.
+pub fn present_mode(vsync: bool) -> PresentMode {
+    if vsync { PresentMode::AutoVsync } else { PresentMode::AutoNoVsync }
+}
+
 fn mouse_look(
     motion: Res<AccumulatedMouseMotion>,
+    config: Res<Config>,
     cursor: Single<&CursorOptions, With<PrimaryWindow>>,
     mut player: Single<(&mut Transform, &mut Player)>,
 ) {
@@ -119,8 +146,9 @@ fn mouse_look(
         return;
     }
     let (tf, p) = &mut *player;
-    p.yaw -= motion.delta.x * MOUSE_SENSITIVITY;
-    p.pitch = (p.pitch - motion.delta.y * MOUSE_SENSITIVITY).clamp(-1.54, 1.54);
+    let turn = MOUSE_SENSITIVITY * config.mouse_sensitivity;
+    p.yaw -= motion.delta.x * turn;
+    p.pitch = (p.pitch - motion.delta.y * turn).clamp(-1.54, 1.54);
     tf.rotation = Quat::from_euler(EulerRot::YXZ, p.yaw, p.pitch, 0.0);
 }
 
@@ -223,7 +251,7 @@ fn move_step(
 fn hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     mut explorer: ResMut<Explorer>,
-    mut config: ResMut<crate::config::Config>,
+    mut config: ResMut<Config>,
     mut preview: ResMut<Preview>,
     mut player: Single<(&mut Transform, &mut Player)>,
 ) {
@@ -260,7 +288,7 @@ fn hotkeys(
 
     if keys.just_pressed(KeyCode::KeyR) {
         // The config file too, in case it has been edited.
-        *config = crate::config::Config::load();
+        *config = Config::load();
         crate::fsread::set_excluded(config.exclude.clone());
         explorer.show_hidden = config.show_hidden;
         explorer.reload();

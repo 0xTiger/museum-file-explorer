@@ -16,6 +16,14 @@ const APP_DIR: &str = "museum-file-explorer";
 const FILE_NAME: &str = "config.toml";
 const SHOW_HIDDEN: &str = "show_hidden";
 const EXCLUDE: &str = "exclude";
+const MOUSE_SENSITIVITY: &str = "mouse_sensitivity";
+const FOV: &str = "fov";
+const VSYNC: &str = "vsync";
+
+const DEFAULT_MOUSE_SENSITIVITY: f32 = 1.0;
+const DEFAULT_FOV: f32 = 75.0;
+/// The widest and narrowest views that are still usable, in degrees.
+const FOV_RANGE: std::ops::RangeInclusive<f32> = 30.0..=120.0;
 
 #[derive(Resource)]
 pub struct Config {
@@ -29,6 +37,12 @@ pub struct Config {
     /// Their doorways are shut by locked doors, as are those of folders
     /// that may not be read.
     pub exclude: Vec<PathBuf>,
+    /// How fast the mouse turns the view, as a multiple of the usual.
+    pub mouse_sensitivity: f32,
+    /// The vertical field of view, in degrees.
+    pub fov: f32,
+    /// Whether frames wait for the display's refresh.
+    pub vsync: bool,
     /// What the file says, for the help: as last read or written, or what
     /// it would say if there isn't one yet.
     pub contents: String,
@@ -36,6 +50,9 @@ pub struct Config {
     pub saved: bool,
     /// What went wrong reading or writing it, if anything did.
     pub error: Option<String>,
+    /// The settings in the file whose values can't be used, and so are
+    /// ignored: the key of each, and what it should have been.
+    pub invalid: Vec<(&'static str, String)>,
 }
 
 /// The folder for this program's settings.
@@ -53,6 +70,15 @@ fn dir() -> Option<PathBuf> {
         }
     };
     Some(base.join(APP_DIR))
+}
+
+/// A number, written with or without a decimal point.
+fn number(value: &toml::Value) -> Option<f32> {
+    match value {
+        toml::Value::Float(f) => Some(*f as f32),
+        toml::Value::Integer(i) => Some(*i as f32),
+        _ => None,
+    }
 }
 
 /// The paths of an `exclude` list, if it is one. Each is given as it is
@@ -96,9 +122,13 @@ impl Config {
             path,
             show_hidden: false,
             exclude: Vec::new(),
+            mouse_sensitivity: DEFAULT_MOUSE_SENSITIVITY,
+            fov: DEFAULT_FOV,
+            vsync: true,
             contents: String::new(),
             saved: false,
             error: None,
+            invalid: Vec::new(),
         };
         let read = config.path.as_ref().map(fs::read_to_string);
         match read {
@@ -108,12 +138,32 @@ impl Config {
                     Ok(table) => {
                         match table.get(SHOW_HIDDEN) {
                             Some(toml::Value::Boolean(on)) => config.show_hidden = *on,
-                            Some(_) => config.error = Some(format!("{SHOW_HIDDEN} must be true or false")),
+                            Some(_) => config.invalid.push((SHOW_HIDDEN, format!("{SHOW_HIDDEN} must be true or false"))),
                             None => {}
                         }
                         match table.get(EXCLUDE).map(excluded_paths) {
                             Some(Some(paths)) => config.exclude = paths,
-                            Some(None) => config.error = Some(format!("{EXCLUDE} must be a list of paths")),
+                            Some(None) => config.invalid.push((EXCLUDE, format!("{EXCLUDE} must be a list of paths"))),
+                            None => {}
+                        }
+                        match table.get(MOUSE_SENSITIVITY).map(number) {
+                            Some(Some(n)) if n.is_finite() && n > 0.0 => config.mouse_sensitivity = n,
+                            Some(_) => config
+                                .invalid
+                                .push((MOUSE_SENSITIVITY, format!("{MOUSE_SENSITIVITY} must be a number above 0"))),
+                            None => {}
+                        }
+                        match table.get(FOV).map(number) {
+                            Some(Some(n)) if FOV_RANGE.contains(&n) => config.fov = n,
+                            Some(_) => config.invalid.push((
+                                FOV,
+                                format!("{FOV} must be from {} to {} (degrees)", FOV_RANGE.start(), FOV_RANGE.end()),
+                            )),
+                            None => {}
+                        }
+                        match table.get(VSYNC) {
+                            Some(toml::Value::Boolean(on)) => config.vsync = *on,
+                            Some(_) => config.invalid.push((VSYNC, format!("{VSYNC} must be true or false"))),
                             None => {}
                         }
                     }
@@ -144,6 +194,42 @@ impl Config {
         // Only so that it is there to be seen and filled in.
         table.entry(EXCLUDE).or_insert_with(|| toml::Value::Array(Vec::new()));
         table
+            .entry(MOUSE_SENSITIVITY)
+            .or_insert(toml::Value::Float(DEFAULT_MOUSE_SENSITIVITY.into()));
+        table.entry(FOV).or_insert(toml::Value::Integer(DEFAULT_FOV as i64));
+        table.entry(VSYNC).or_insert(toml::Value::Boolean(true));
+        table
+    }
+
+    /// The lines of `contents`, each with whether it is of a setting whose
+    /// value can't be used.
+    pub fn marked_lines(&self) -> Vec<(&str, bool)> {
+        // A value may run over several lines: it lasts until the next key.
+        let mut bad = false;
+        // Keys below a `[table]` heading are not ours.
+        let mut in_table = false;
+        self.contents
+            .lines()
+            .map(|line| {
+                let text = line.trim();
+                let heading = text.trim_start_matches('[').trim_end_matches(']').trim();
+                if text.starts_with('[')
+                    && text.ends_with(']')
+                    && !heading.is_empty()
+                    && heading.chars().all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c))
+                {
+                    in_table = true;
+                    bad = false;
+                } else if let Some((key, _)) = text.split_once('=')
+                    && let key = key.trim()
+                    && !key.is_empty()
+                    && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                {
+                    bad = !in_table && self.invalid.iter().any(|(k, _)| *k == key);
+                }
+                (line, bad && !text.is_empty() && !text.starts_with('#'))
+            })
+            .collect()
     }
 
     /// Changes whether hidden files are shown, and writes the file.
@@ -163,6 +249,8 @@ impl Config {
                 self.saved = true;
                 self.error = None;
                 self.contents = text;
+                // Whatever the file said of it, it now says this.
+                self.invalid.retain(|(key, _)| *key != SHOW_HIDDEN);
             }
             Err(e) => {
                 self.error = Some(format!("not saved: {e}"));
@@ -188,12 +276,19 @@ mod tests {
 
         let mut config = Config::load_from(Some(path.clone()));
         assert!(!config.show_hidden && !config.saved && config.error.is_none());
-        assert_eq!(config.contents.trim(), "exclude = []\nshow_hidden = false");
+        assert_eq!(
+            config.contents.trim(),
+            "exclude = []\nfov = 75\nmouse_sensitivity = 1.0\nshow_hidden = false\nvsync = true"
+        );
+        assert!(config.mouse_sensitivity == 1.0 && config.fov == 75.0 && config.vsync);
         assert!(!path.exists(), "nothing is written until a setting changes");
 
         config.set_show_hidden(true);
         assert!(config.saved && config.error.is_none());
-        assert_eq!(fs::read_to_string(&path).unwrap().trim(), "exclude = []\nshow_hidden = true");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap().trim(),
+            "exclude = []\nfov = 75\nmouse_sensitivity = 1.0\nshow_hidden = true\nvsync = true"
+        );
         assert!(Config::load_from(Some(path.clone())).show_hidden);
 
         fs::write(&path, "other = 3\nshow_hidden = true\nexclude = [\"/a/b/\", \"~/c\", \"rel\"]\n").unwrap();
@@ -208,10 +303,33 @@ mod tests {
 
         fs::write(&path, "show_hidden = \"yes\"\n").unwrap();
         let bad = Config::load_from(Some(path.clone()));
-        assert!(!bad.show_hidden && bad.error.is_some());
+        assert!(!bad.show_hidden && bad.invalid.len() == 1 && bad.error.is_none());
         fs::write(&path, "exclude = \"/a\"\n").unwrap();
-        let bad = Config::load_from(Some(path));
-        assert!(bad.exclude.is_empty() && bad.error.is_some());
+        let bad = Config::load_from(Some(path.clone()));
+        assert!(bad.exclude.is_empty() && bad.invalid.len() == 1);
+
+        fs::write(&path, "mouse_sensitivity = 2\nfov = 90.5\nvsync = false\n").unwrap();
+        let set = Config::load_from(Some(path.clone()));
+        assert!(set.mouse_sensitivity == 2.0 && set.fov == 90.5 && !set.vsync);
+        assert!(set.error.is_none() && set.invalid.is_empty());
+        for wrong in ["mouse_sensitivity = 0", "mouse_sensitivity = \"fast\"", "fov = 500", "fov = true", "vsync = 1"] {
+            fs::write(&path, wrong).unwrap();
+            let bad = Config::load_from(Some(path.clone()));
+            assert!(bad.invalid.len() == 1, "{wrong}");
+            assert!(bad.mouse_sensitivity == 1.0 && bad.fov == 75.0 && bad.vsync, "{wrong}");
+        }
+
+        // Each wrong value is marked, to its end, and nothing else is.
+        let text = "# fov = 500\nfov = 500\nvsync = true\nexclude = [\n  3,\n]\nshow_hidden = 1\n\n[other]\nfov = 500\n";
+        fs::write(&path, text).unwrap();
+        let mut bad = Config::load_from(Some(path));
+        assert_eq!(bad.invalid.len(), 3);
+        let marks: Vec<bool> = bad.marked_lines().iter().map(|(_, bad)| *bad).collect();
+        assert_eq!(marks, [false, true, false, true, true, true, true, false, false, false]);
+        // Toggling it sets it right.
+        bad.set_show_hidden(true);
+        assert_eq!(bad.invalid.len(), 2);
+        assert!(bad.marked_lines().iter().all(|(line, bad)| !bad || !line.starts_with(SHOW_HIDDEN)));
         let _ = fs::remove_dir_all(&dir);
     }
 }

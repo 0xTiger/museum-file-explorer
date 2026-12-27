@@ -56,6 +56,7 @@ fn main() {
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: "Museum File Explorer".into(),
+                present_mode: player::present_mode(config.vsync),
                 ..default()
             }),
             ..default()
