@@ -67,6 +67,16 @@
 //!   lead straight out from it, so they (and all beyond them) are turned
 //!   by angles other than quarter turns. See [`round_room`].
 //!
+//! The root of the filesystem (`/`, or a drive's `C:\`) is a grand rotunda:
+//! a round room like a large repository's, with a fountain in the middle
+//! of it under a steep, coffered dome. It has no parent to keep clear of,
+//! so its doorways are spread all the way round the wall. With several
+//! floors, the galleries stand on arcades (columns round the open middle,
+//! with arches between them), the dome springs from the highest arcade, and
+//! two grand staircases come down from the first gallery towards the
+//! fountain, one from the east and one from the west. See [`round_room`]
+//! and [`Grand`]; it is built by `world/grand.rs`.
+//!
 //! `/proc` (on Linux) is an engine room: the folders of the processes are
 //! not doorways, of which there would be hundreds, but machines in racks
 //! standing in rows down the room where the freestanding bookcases would
@@ -286,6 +296,33 @@ const TALL_MIN_R: f32 = 10.0;
 const MAX_GROWN_FLOORS: usize = 4;
 const RING_RUN: usize = 3;
 const RING_GAP: f32 = 1.5;
+/// The grand rotunda at the root of the filesystem (see [`Grand`]). Its
+/// wall has this many places for doorways on each floor, all the way round
+/// it: the fewer if those hold all its subfolders on two floors. Always a
+/// multiple of four, so that the grand staircases, due east and west, come
+/// down between two of them.
+const GRAND_SLOTS: [usize; 2] = [8, 12];
+/// Its radius at least, with one floor.
+const GRAND_MIN_R: f32 = 12.0;
+/// Radius of its fountain's basin, and the floor kept free round that, to
+/// walk round the fountain past the feet of the stairs.
+pub const FOUNTAIN_R: f32 = 2.4;
+const FOUNTAIN_AROUND: f32 = 2.6;
+/// How far a flight of its grand staircases reaches from the edge of the
+/// gallery towards the middle of the room, and how wide it is at most.
+pub const GRAND_RUN: f32 = 7.2;
+const GRAND_FLIGHT_W: f32 = 4.0;
+/// How far in from the edge of its galleries the middles of the columns
+/// under them are, half the width of a column with its base, and about how
+/// far apart the columns stand.
+pub const COLUMN_INSET: f32 = 0.3;
+pub const COLUMN_HALF: f32 = 0.3;
+const COLUMN_PITCH: f32 = 4.2;
+/// How high its dome is for its width: a steep one.
+const GRAND_DOME: f32 = 1.15;
+/// From the middle of the fountain to the README's plinth in front of it.
+const FOUNTAIN_PLINTH: f32 = FOUNTAIN_R + 1.3;
+
 /// Images smaller than this many pixels (on their longer side) make
 /// smaller pictures: icons aren't blown up to the size of paintings.
 const PICTURE_FULL_PX: f32 = 768.0;
@@ -988,8 +1025,25 @@ pub struct Round {
     /// How far the dome rises above the top of the wall.
     pub dome: f32,
     /// Bearings of the low and the high end of the stairwell, which curves
-    /// along the wall, if the room has several floors.
+    /// along the wall, if the room has several floors (a grand rotunda:
+    /// more than two, the grand staircases being the way to the first
+    /// gallery).
     pub stairs: Option<(f32, f32)>,
+    /// Set if this is the grand rotunda at the root of the filesystem.
+    pub grand: Option<Grand>,
+}
+
+/// What only the grand rotunda at the root of the filesystem has (see the
+/// module docs), besides its fountain, which is in the middle of it.
+#[derive(Clone, Copy, Debug)]
+pub struct Grand {
+    /// How many columns stand round the open middle on each floor, under
+    /// the edge of the gallery above (or of the dome), if the room has
+    /// several floors: evenly spaced, with the middle of a gap between
+    /// two of them due north.
+    pub columns: usize,
+    /// Width of a flight of the grand staircases.
+    pub flight_w: f32,
 }
 
 /// A flat stretch of a round room's wall, between two bearings.
@@ -1036,6 +1090,35 @@ impl Round {
     /// Inner edge of the galleries of the upper floors.
     pub fn atrium(&self) -> f32 {
         self.radius - GALLERY_W
+    }
+
+    /// Radius of the dome where it starts, when built with `floors`
+    /// floors: it rises from the wall, or in a grand rotunda with
+    /// galleries from the arcade round the open middle.
+    pub fn dome_radius(&self, floors: usize) -> f32 {
+        if self.grand.is_some() && floors > 1 { self.atrium() } else { self.radius }
+    }
+
+    /// The flights of a grand rotunda's staircases when built with
+    /// `floors` floors, each as a frame: its origin on the ground under
+    /// the middle of the flight's top end, which is at the edge of the
+    /// first gallery, +z down the flight towards the middle of the room,
+    /// for [`GRAND_RUN`]. One comes from the east and one from the west,
+    /// so they are square to the room.
+    pub fn grand_flights(&self, floors: usize) -> Vec<Place> {
+        if self.grand.is_none() || floors < 2 {
+            return Vec::new();
+        }
+        [(1.0, 3), (-1.0, 1)]
+            .into_iter()
+            .map(|(side, quarter)| Place::new(self.centre + Vec3::X * (side * self.atrium()), quarter))
+            .collect()
+    }
+
+    /// Bearings of the columns of a grand rotunda (see [`Grand::columns`]).
+    pub fn column_bearings(&self) -> impl Iterator<Item = f32> + '_ {
+        let count = self.grand.map_or(0, |g| g.columns);
+        (0..count).map(move |i| (i as f32 + 0.5) * std::f32::consts::TAU / count as f32)
     }
 }
 
@@ -1345,16 +1428,33 @@ impl RoomLayout {
             let mut out = vec![part(0.0, wall, 0.0, TAU, 0.0, 0.0)];
             out.extend(corridor);
             let floors = floors.min(self.floors);
-            let Some((low, high)) = round.stairs else {
-                return out;
-            };
             for k in 1..floors {
                 let y = k as f32 * FLOOR_H;
-                out.push(part(edge, wall, high, low + TAU, y, 0.0));
-                out.push(part(edge, round.radius - STAIR_W, low, high, y, 0.0));
+                match round.stairs {
+                    Some((low, high)) => {
+                        out.push(part(edge, wall, high, low + TAU, y, 0.0));
+                        out.push(part(edge, round.radius - STAIR_W, low, high, y, 0.0));
+                    }
+                    None => out.push(part(edge, wall, 0.0, TAU, y, 0.0)),
+                }
             }
-            for k in 0..floors.saturating_sub(1) {
-                out.push(part(round.radius - STAIR_W, wall, low, high, k as f32 * FLOOR_H, FLOOR_H));
+            if let Some((low, high)) = round.stairs {
+                for k in 0..floors.saturating_sub(1) {
+                    out.push(part(round.radius - STAIR_W, wall, low, high, k as f32 * FLOOR_H, FLOOR_H));
+                }
+            }
+            // A grand rotunda's staircases: ramps from the ground up to the
+            // edge of the first gallery.
+            let half = round.grand.map_or(0.0, |g| g.flight_w / 2.0);
+            for flight in round.grand_flights(floors) {
+                let (a, b) = (flight.apply(Vec3::new(-half, 0.0, 0.0)), flight.apply(Vec3::new(half, 0.0, GRAND_RUN)));
+                out.push(Surface {
+                    min: a.xz().min(b.xz()),
+                    max: a.xz().max(b.xz()),
+                    origin: flight.apply(Vec3::Z * GRAND_RUN),
+                    grad: -flight.rotate(Vec3::Z).xz() * (FLOOR_H / GRAND_RUN),
+                    sector: None,
+                });
             }
             return out;
         }
@@ -1894,7 +1994,14 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
         let _timing = perf::span("history hall");
         return gitlog::layout(path);
     }
-    let has_entrance = path.parent().is_some();
+    // The root of the filesystem: `/`, or a drive on Windows.
+    compute_as(path, show_hidden, always_show, path.parent().is_none())
+}
+
+/// Lays out the room of the folder at `path`, as the root of the
+/// filesystem (which has no way out, and is a grand rotunda) if `root`.
+fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, root: bool) -> RoomLayout {
+    let has_entrance = !root;
     // A repository's room depends on its history: until git has read that,
     // there is no telling what the room is like.
     let log = gitlog::door(path);
@@ -2050,8 +2157,11 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
     let heap = stats.as_ref().map(|s| Heap::new(s.commits.len(), &path.to_string_lossy()));
     let repo = stats.as_deref().zip(heap.as_ref());
     let size = stats.as_ref().map(|s| gitlog::RepoSize::of(s.count));
-    if size.is_some_and(|s| s != gitlog::RepoSize::Small) || pictures.len() > ROTUNDA_PICTURES {
-        return round_room(common, rooms, &groups, &pictures, readme, repo, size);
+    // The root of the filesystem is a grand rotunda, unless it is a
+    // repository, whose heap of commits wants the middle of the room.
+    let grand = root && stats.is_none();
+    if grand || size.is_some_and(|s| s != gitlog::RepoSize::Small) || pictures.len() > ROTUNDA_PICTURES {
+        return round_room(common, rooms, &groups, &pictures, readme, repo, size, grand);
     }
 
     // Many subfolders: stack the doorways into floors (east and west walls
@@ -2238,6 +2348,14 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
 /// floors, as in other rooms: each has its doorways in the same places, the
 /// galleries are a ring along the wall, and the stairs curve along it on
 /// the entrance's left.
+///
+/// The root of the filesystem (`grand`) is a grand rotunda: see the module
+/// docs. Nothing leads into it, so its doorways are all the way round the
+/// wall, in [`GRAND_SLOTS`] places on each floor; where it has more than
+/// two floors, stairs along the wall as in other round rooms take up one
+/// of those places, the one nearest due south on the west side. Its
+/// pictures hang on the wall alone, and it grows outwards only.
+#[allow(clippy::too_many_arguments)]
 fn round_room(
     common: RoomLayout,
     rooms: Vec<FsEntry>,
@@ -2246,19 +2364,34 @@ fn round_room(
     readme: Option<FsEntry>,
     repo: Option<(&gitlog::Stats, &Heap)>,
     size: Option<gitlog::RepoSize>,
+    grand: bool,
 ) -> RoomLayout {
-    use std::f32::consts::{FRAC_PI_4, PI};
-    let door_floors = if rooms.len() > DOORS_PER_FLOOR {
-        rooms.len().div_ceil(DOORS_PER_FLOOR)
-    } else {
-        1
+    use std::f32::consts::{FRAC_PI_4, PI, TAU};
+    // A grand rotunda: how many places for doorways there are round the
+    // wall. Two floors of the fewer, if that will do; else two floors of
+    // the more; else as many floors as it takes, with stairs along the wall
+    // in one of the places.
+    let grand_slots = grand.then(|| match rooms.len() {
+        n if n <= 2 * GRAND_SLOTS[0] => GRAND_SLOTS[0],
+        _ => GRAND_SLOTS[1],
+    });
+    // Doorways a floor holds, and how many floors there are of them.
+    let (cap, door_floors) = match grand_slots {
+        Some(slots) if rooms.len() <= 2 * slots => (slots, rooms.len().div_ceil(slots).max(1)),
+        Some(slots) => (slots - 1, rooms.len().div_ceil(slots - 1)),
+        None => (DOORS_PER_FLOOR, rooms.len().div_ceil(DOORS_PER_FLOOR).max(1)),
     };
-    let per_floor = if door_floors > 1 { DOORS_PER_FLOOR } else { rooms.len() };
+    let per_floor = if door_floors > 1 { cap } else { rooms.len() };
     // An odd number of doorways has one in the middle, opposite the
     // entrance; the rest are on either side by turns, starting on the east.
-    let centred = per_floor % 2 == 1;
+    // (In a grand rotunda none is in the middle, whatever their number.)
+    let centred = per_floor % 2 == 1 && !grand;
     let reach = if centred { (per_floor / 2) as f32 } else { per_floor as f32 / 2.0 - 0.5 };
-    let spacing = if reach > 0.0 { (FRAC_PI_2 / reach).min(FRAC_PI_4) } else { FRAC_PI_4 };
+    let spacing = match grand_slots {
+        Some(slots) => TAU / slots as f32,
+        None if reach > 0.0 => (FRAC_PI_2 / reach).min(FRAC_PI_4),
+        None => FRAC_PI_4,
+    };
     let slot_bearing = |i: usize| {
         let (steps, east) = if centred {
             (i.div_ceil(2) as f32, i % 2 == 1)
@@ -2271,12 +2404,16 @@ fn round_room(
     bearings.sort_by(f32::total_cmp);
 
     let for_size = match size {
+        // Room for the grand staircases between the galleries and the
+        // fountain.
+        None if grand && door_floors > 1 => GALLERY_W + GRAND_RUN + FOUNTAIN_AROUND + FOUNTAIN_R,
+        None if grand => GRAND_MIN_R,
         None => GALLERY_MIN_R,
         Some(gitlog::RepoSize::Small | gitlog::RepoSize::Medium) => ROUND_MIN_R[0],
         Some(gitlog::RepoSize::Large) => ROUND_MIN_R[1],
         Some(gitlog::RepoSize::Massive) => ROUND_MIN_R[2],
     };
-    let for_doors = if per_floor > 1 {
+    let for_doors = if per_floor > 1 || grand {
         ROUND_SLOT_HALF / (spacing / 2.0).tan() - CORRIDOR_LEN + 0.1
     } else {
         0.0
@@ -2296,11 +2433,18 @@ fn round_room(
             centre: Vec3::ZERO,
             radius,
             facets: Vec::new(),
-            dome: (0.4 * radius).max(for_dome).min(radius),
-            stairs: (floors > 1).then(|| {
+            dome: if grand {
+                GRAND_DOME * if floors > 1 { radius - GALLERY_W } else { radius }
+            } else {
+                (0.4 * radius).max(for_dome).min(radius)
+            },
+            stairs: (floors > if grand { 2 } else { 1 }).then(|| {
                 let half = STAIR_HALF / (radius - STAIR_W / 2.0);
-                (-3.0 * FRAC_PI_4 - half, -3.0 * FRAC_PI_4 + half)
+                // In the place the doorways leave free.
+                let middle = if grand { spacing / 2.0 - PI } else { -3.0 * FRAC_PI_4 };
+                (middle - half, middle + half)
             }),
+            grand: None,
         };
         let door_half = (DOOR_FACET / 2.0 / radius).asin();
         let facet = 2.0 * (FACET_W / 2.0 / radius).asin();
@@ -2350,7 +2494,7 @@ fn round_room(
     // for the stairs: by three floors for every two steps outwards (a
     // floor, a step, two floors, a step, and so on).
     let mut floors = door_floors;
-    let top_floors = if pictures.is_empty() { door_floors } else { door_floors.max(MAX_GROWN_FLOORS) };
+    let top_floors = if pictures.is_empty() || grand { door_floors } else { door_floors.max(MAX_GROWN_FLOORS) };
     let mut step = 0;
     let (mut round, units, books, hung) = loop {
         let (round, slots, facets) = build(radius, floors);
@@ -2359,8 +2503,10 @@ fn round_room(
             let mut facets = facets.get(used..).unwrap_or_default().to_vec();
             facets.resize(free.len(), None);
             let inside = repo.map_or(0.0, |(_, heap)| heap.radius + STATUE_RING + RING_FROM_STATUES);
-            free.extend(ring_stands(&round, inside).into_iter().map(|p| (UnitKind::Freestanding, p)));
-            Some((units, books, hang_pictures(pictures, &picture_tiers(&free, &facets, repo.is_none()))?))
+            if !grand {
+                free.extend(ring_stands(&round, inside).into_iter().map(|p| (UnitKind::Freestanding, p)));
+            }
+            Some((units, books, hang_pictures(pictures, &picture_tiers(&free, &facets, repo.is_none() && !grand))?))
         });
         if let Some((units, books, hung)) = hung {
             break (round, units, books, hung);
@@ -2402,6 +2548,15 @@ fn round_room(
     }
     round.facets.retain(|f| f.to > f.from);
     let centre = round.centre;
+    if let Some(slots) = grand_slots {
+        // The columns: a whole number of them to each place for a doorway,
+        // so the grand staircases come down between two of them, and are as
+        // wide as the gap.
+        let ring = round.atrium() + COLUMN_INSET;
+        let columns = slots * ((TAU * ring / (slots as f32 * COLUMN_PITCH)).round() as usize).max(1);
+        let gap = 2.0 * ring * (PI / columns as f32).sin() - 2.0 * COLUMN_HALF;
+        round.grand = Some(Grand { columns: if floors > 1 { columns } else { 0 }, flight_w: (gap - 0.3).min(GRAND_FLIGHT_W) });
+    }
 
     // All the doorway facets are alike: as far from the centre.
     let door_r = (radius * radius - DOOR_FACET * DOOR_FACET / 4.0).sqrt();
@@ -2409,7 +2564,7 @@ fn round_room(
         .into_iter()
         .enumerate()
         .map(|(i, entry)| {
-            let (floor, slot) = if door_floors > 1 { (i / DOORS_PER_FLOOR, i % DOORS_PER_FLOOR) } else { (0, i) };
+            let (floor, slot) = (i / cap, i % cap);
             let bearing = slot_bearing(slot);
             let outward = bearing_dir(bearing);
             let point = centre + outward * door_r + Vec3::Y * (floor as f32 * FLOOR_H);
@@ -2428,8 +2583,9 @@ fn round_room(
         .collect();
 
     // The README is in the ring of statues, on the side of the entrance;
-    // with no pile to stand round, in the middle of the room.
-    let ring = repo.map_or(0.0, |(_, heap)| heap.radius + STATUE_RING);
+    // with no pile to stand round, in the middle of the room, or in front
+    // of the fountain that is there.
+    let ring = repo.map_or(if grand { FOUNTAIN_PLINTH } else { 0.0 }, |(_, heap)| heap.radius + STATUE_RING);
     let mut l = RoomLayout {
         width: 2.0 * radius,
         depth: 2.0 * radius,
@@ -3717,6 +3873,135 @@ pub mod tests {
         // Medium, large, massive.
         assert!(radii.windows(2).all(|w| w[0] <= w[1]), "{radii:?}");
         assert!(radii[1] < radii[2] && radii[3] < radii[4], "{radii:?}");
+    }
+
+    /// The root of a throwaway folder laid out as the root of the
+    /// filesystem is: a grand rotunda, with `files` files and `rooms`
+    /// subfolders that each become a room.
+    pub fn grand_room(files: usize, rooms: usize) -> RoomLayout {
+        let name = format!("fv3d-grand-{files}-{rooms}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("README.md"), "# hello\n").unwrap();
+        for i in 0..files {
+            std::fs::write(root.join(format!("f{i:04}.txt")), "x").unwrap();
+        }
+        for i in 0..rooms {
+            std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
+        }
+        let l = compute_as(&root, false, &HashSet::new(), true);
+        std::fs::remove_dir_all(&root).unwrap();
+        l
+    }
+
+    /// The root of the filesystem is a grand rotunda: nothing leads into
+    /// it, its doorways are all the way round the wall, and the rooms
+    /// behind them run into neither it nor one another; with several
+    /// floors, columns stand round the open middle and two grand flights
+    /// of stairs lead from the ground to the first gallery, coming down
+    /// towards the fountain and stopping well short of it; with more than
+    /// two, stairs along the wall lead on from there, clear of the
+    /// doorways.
+    #[test]
+    fn the_root_is_a_grand_rotunda() {
+        for (rooms, floors) in [(0, 1), (3, 1), (8, 1), (9, 2), (16, 2), (17, 2), (24, 2), (25, 3), (40, 4)] {
+            let l = grand_room(120, rooms);
+            let case = format!("{rooms} rooms");
+            let shape = l.round.as_ref().expect("not round");
+            let grand = shape.grand.expect("not grand");
+            let (centre, radius) = (shape.centre, shape.radius);
+            assert!(!l.has_entrance && !l.has_corridor());
+            assert_eq!((l.doors.len(), l.floors), (rooms, floors), "{case}");
+            assert_eq!(shape.stairs.is_some(), floors > 2, "{case}");
+            assert_eq!(l.books.len(), 120, "{case}");
+            assert!(l.pile.is_none() && l.statues.is_empty() && l.stands.is_empty());
+            // A steep dome: higher than it is wide at its foot by half.
+            assert!(shape.dome > shape.dome_radius(floors), "{case}: a flat dome");
+
+            // The README is in front of the fountain, with room to stand
+            // at it.
+            let readme = l.readme.as_ref().expect("no plinth");
+            assert!((readme.pos - centre).length() > FOUNTAIN_R + 1.0, "{case}: plinth in the fountain");
+
+            let (half, deep) = (MAX_ROOM_W / 2.0 + WALL_T, 30.0);
+            let within = |d: &Door, p: Vec3| {
+                let q = d.child_place.to_local(p);
+                q.x.abs() < half - 0.01 && q.z < WALL_T - 0.01 && q.z > -deep
+            };
+            let surfaces = l.surfaces_local(l.floors);
+            let heights = |p: Vec3| -> Vec<f32> { surfaces.iter().filter_map(|s| s.height_at(p.xz())).collect() };
+            for floor in 0..l.floors {
+                let here: Vec<&Door> = l.doors.iter().filter(|d| d.floor == floor).collect();
+                let y = floor as f32 * FLOOR_H;
+                for (i, d) in here.iter().enumerate() {
+                    assert!(d.wall == Wall::Round && (d.point.y - y).abs() < 1e-4);
+                    let on_wall = (d.point - centre).xz();
+                    assert!(on_wall.length() <= radius && on_wall.length() > radius - 0.2);
+                    assert!(on_wall.normalize().dot(d.outward.xz()) > 0.9999);
+                    assert!(d.child_place.pos.abs_diff_eq(d.point + d.outward * CORRIDOR_LEN, 1e-4));
+                    let inside = d.point - d.outward * (GALLERY_W / 2.0);
+                    assert!(heights(inside).iter().any(|h| (h - y).abs() < 1e-3), "{case}: no floor at a doorway");
+                    // Not where the stairs along the wall are.
+                    if let Some((low, high)) = shape.stairs {
+                        let bearing = on_wall.x.atan2(-on_wall.y);
+                        let clear = (DOOR_W / 2.0 + 0.5) / radius;
+                        assert!(bearing < low - clear || bearing > high + clear, "{case}: a doorway on the stairs");
+                    }
+                    for k in 0..=26 {
+                        for j in 0..=60 {
+                            let (x, z) = (-half + 2.0 * half * k as f32 / 26.0, WALL_T - deep * j as f32 / 60.0);
+                            let p = d.child_place.apply(Vec3::new(x, 0.0, z));
+                            assert!((p - centre).xz().length() > radius + WALL_T - 0.05, "{case}: a room behind reaches in");
+                            for o in &here[..i] {
+                                assert!(!within(o, p), "{case}: rooms behind doorways overlap");
+                            }
+                        }
+                    }
+                }
+            }
+
+            let flights = shape.grand_flights(floors);
+            assert_eq!(flights.len(), if floors > 1 { 2 } else { 0 }, "{case}");
+            if floors == 1 {
+                assert_eq!(grand.columns, 0);
+                continue;
+            }
+            // The columns: a whole number to a quarter of the room, the
+            // flights between two of them.
+            assert!(grand.columns >= 8 && grand.columns.is_multiple_of(4), "{case}: {} columns", grand.columns);
+            let ring = shape.atrium() + COLUMN_INSET;
+            let gap = 2.0 * ring * (PI / grand.columns as f32).sin() - 2.0 * COLUMN_HALF;
+            assert!(grand.flight_w >= 2.5 && grand.flight_w < gap, "{case}: flights {} wide in gaps of {gap}", grand.flight_w);
+            for (flight, column) in flights.iter().flat_map(|f| shape.column_bearings().map(move |c| (f, c))) {
+                let at = flight.to_local(centre + bearing_dir(column) * ring);
+                assert!(at.x.abs() > grand.flight_w / 2.0 + COLUMN_HALF || at.z < -1.0, "{case}: a column on the stairs");
+            }
+            for flight in &flights {
+                // Towards the middle of the room, and well short of the
+                // fountain.
+                let foot = flight.apply(Vec3::Z * GRAND_RUN);
+                let top = flight.apply(Vec3::ZERO);
+                assert!(((top - centre).xz().length() - shape.atrium()).abs() < 1e-3, "{case}");
+                let left = (foot - centre).xz().length();
+                assert!(left < (top - centre).xz().length() - GRAND_RUN + 1e-3, "{case}: stairs not towards the middle");
+                assert!(left >= FOUNTAIN_R + FOUNTAIN_AROUND - 1e-3, "{case}: {left} from the fountain to the stairs");
+                // A ramp from the ground to the gallery, all across it.
+                for x in [-0.49, 0.0, 0.49] {
+                    let mut last = 0.0;
+                    for i in 0..=40 {
+                        let f = i as f32 / 40.0;
+                        let p = flight.apply(Vec3::new(x * grand.flight_w, 0.0, GRAND_RUN * (1.0 - f)));
+                        let h = heights(p).into_iter().filter(|h| *h <= last + 0.6).reduce(f32::max).expect("no ground");
+                        assert!((h - FLOOR_H * f).abs() < 0.2, "{case}: {h} high {f} of the way up");
+                        last = h;
+                    }
+                    // On from the top of it, the gallery.
+                    let on = flight.apply(Vec3::new(x * grand.flight_w, 0.0, -1.0));
+                    assert!(heights(on).iter().any(|h| (h - FLOOR_H).abs() < 1e-3), "{case}: no gallery at the top");
+                }
+            }
+        }
     }
 
     /// In a round room the doorways are in the far half of the wall, as

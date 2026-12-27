@@ -2,7 +2,8 @@
 //! `layout::round_room`): the wall, a ring of flat stretches with the
 //! doorways in it, the dome over it, the galleries and the curved stairs of
 //! the upper floors, the lamps and the spotlights on the pile of commits,
-//! and the statues of the authors.
+//! and the statues of the authors. The grand rotunda at the root of the
+//! filesystem is one of them too; what only that has is in `grand.rs`.
 
 use std::f32::consts::TAU;
 
@@ -26,7 +27,7 @@ const SPOT_LIGHT: f32 = 9000.0;
 
 /// The bearings from `from` to `to` in equal steps, none of them longer
 /// than [`ARC_STEP`] at `radius`.
-fn arc(from: f32, to: f32, radius: f32) -> Vec<f32> {
+pub(super) fn arc(from: f32, to: f32, radius: f32) -> Vec<f32> {
     let steps = (((to - from) * radius / ARC_STEP).ceil() as usize).max(1);
     (0..=steps).map(|i| from + (to - from) * i as f32 / steps as f32).collect()
 }
@@ -111,6 +112,10 @@ pub(super) fn shell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, round: &
 
         // The dome over this facet: a strip of faces from the top of the
         // wall to the top of the dome, shaded as the round thing it is.
+        // (A grand rotunda has a dome of its own.)
+        if round.grand.is_some() {
+            continue;
+        }
         let sphere = (round.radius * round.radius + round.dome * round.dome) / (2.0 * round.dome);
         let middle = centre + up(top + round.dome - sphere);
         let at = |bearing: f32, ring: usize| {
@@ -151,6 +156,15 @@ pub(super) fn shell(b: &mut Builder, assets: &Assets3d, l: &RoomLayout, round: &
     galleries(b, assets, round, floors);
     if let Some((low, high)) = round.stairs {
         stairs(b, assets, round, floors, top, low, high);
+    }
+    if round.grand.is_some() {
+        grand::dome(b, assets, round, floors);
+        grand::arcades(b, assets, round, floors);
+        grand::stairs(b, assets, round, floors);
+        grand::fountain(b, assets, round);
+        let (ring, crown) = grand::lamps(b, assets, round, floors);
+        (b.ring, b.crown) = (Some(ring), Some(crown));
+        return;
     }
 
     // Lamps on rods from the dome, in a ring: as high as the lamps of
@@ -272,9 +286,15 @@ fn galleries(b: &mut Builder, assets: &Assets3d, round: &Round, floors: usize) {
                 );
             }
         }
-        let edge = arc(0.0, TAU, inner);
-        for pair in edge.windows(2) {
-            railing(b, &assets.trim, at(pair[0], inner, y), at(pair[1], inner, y));
+        // The railing round the open middle, but for where a grand
+        // rotunda's staircases come up to the first gallery.
+        let gaps = if level == 1 { grand::gallery_gaps(round, floors) } else { Vec::new() };
+        let mut from = gaps.last().map_or(0.0, |gap| gap.1 - TAU);
+        for to in gaps.iter().map(|gap| gap.0).chain(gaps.is_empty().then_some(TAU)) {
+            for pair in arc(from, to, inner).windows(2) {
+                railing(b, &assets.trim, at(pair[0], inner, y), at(pair[1], inner, y));
+            }
+            from = gaps.iter().find(|gap| gap.0 == to).map_or(to, |gap| gap.1);
         }
     }
 }

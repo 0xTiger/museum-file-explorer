@@ -56,6 +56,8 @@ Files that usually hold secrets (`.env`, `*.pem`, `*.key`, `id_rsa` and the like
 
 PDFs are untidy stacks of paper on the shelves; `E` shows one a page at a time, and `[` and `]` turn the pages.
 
+The root of the filesystem (`/`, or a drive such as `C:\` on Windows) is a grand rotunda: a round hall with a fountain in the middle under a steep coffered dome, and doorways all the way round. When it has enough folders for a second floor, the galleries stand on arcades of columns and arches, and two grand staircases come down from the first gallery towards the fountain.
+
 On Linux, three system folders are halls of machinery rather than libraries:
 
 - `/dev`: disks are cabinets with spinning platters, more and larger ones the more the disk holds; `console`, `tty`, `tty0` and `ptmx` are teletypes; `null` is a pit in the floor.

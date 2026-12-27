@@ -71,6 +71,7 @@ use crate::player::{EYE_HEIGHT, Player};
 
 mod dust;
 mod engine;
+mod grand;
 mod htop;
 mod machinery;
 mod pictures;
@@ -213,6 +214,7 @@ impl Plugin for WorldPlugin {
                     dust::animate,
                     htop::update,
                     machinery::animate,
+                    grand::animate,
                     pictures::load.after(stream_rooms),
                     pictures::animate,
                 )
@@ -261,8 +263,10 @@ struct Spawned {
     /// The room's fire, likewise: its position and flicker phase, and
     /// whether there is one.
     fire: [[f32; 4]; 2],
-    /// The room's lamps, likewise, if they hang in a ring.
+    /// The room's lamps, likewise, if they hang in a ring, and those of
+    /// the second ring a grand rotunda has.
     ring: [[f32; 4]; 2],
+    crown: [[f32; 4]; 2],
     /// The spotlights on the room's pile of commits, likewise (see
     /// [`spot_rows`]), and the layers of the shadow maps they hold.
     spots: [[f32; 4]; SPOT_ROWS],
@@ -648,6 +652,16 @@ struct Assets3d {
     /// A cylinder one metre high and across, standing on its end about
     /// the origin: whatever is round is made of it.
     drum: Handle<Mesh>,
+    /// The grand rotunda (see `grand.rs`): the ribs of its dome, the
+    /// slopes and the sunk panels of the coffers between them, the gilt
+    /// rosettes on those and the boss at the top of it; the water of its
+    /// fountain, lying and falling.
+    plaster: Mat,
+    coffer: Mat,
+    umber: Mat,
+    rosette: Mat,
+    water: Mat,
+    spray: Mat,
 }
 
 /// Degrees of hue the random devices' books turn through per second.
@@ -741,6 +755,27 @@ fn setup_assets(
         needle: mat(Color::srgb(0.7, 0.05, 0.04), 0.5),
         void: mat(Color::BLACK, 1.0),
         drum: meshes.add(Mesh::from(Cylinder::new(0.5, 1.0))),
+        plaster: mat(Color::srgb(0.90, 0.83, 0.66), 0.9),
+        coffer: mat(Color::srgb(0.66, 0.50, 0.27), 0.9),
+        umber: mat(Color::srgb(0.40, 0.27, 0.14), 0.9),
+        rosette: mat(Color::srgb(0.95, 0.72, 0.25), 0.45),
+        water: Handle::default(),
+        spray: Handle::default(),
+    };
+    let assets = Assets3d {
+        water: add(StandardMaterial {
+            base_color: Color::srgb(0.10, 0.30, 0.36),
+            emissive: LinearRgba::rgb(0.01, 0.05, 0.07),
+            perceptual_roughness: 0.12,
+            ..default()
+        }),
+        spray: add(StandardMaterial {
+            base_color: Color::srgb(0.75, 0.88, 0.95),
+            emissive: LinearRgba::rgb(0.35, 0.5, 0.6),
+            perceptual_roughness: 0.3,
+            ..default()
+        }),
+        ..assets
     };
     let assets = Assets3d {
         screen: add(htop::material(assets.screen_image.clone())),
@@ -1108,7 +1143,7 @@ fn cull_rooms(
     };
     const NONE: [[f32; 4]; 2] = [[0.0; 4]; 2];
     for (path, s) in &explorer.spawned {
-        write(s.room_slot, Cell::Room(path.clone()), [s.lamps, NONE, s.fire], [s.ring, NONE], s.spots);
+        write(s.room_slot, Cell::Room(path.clone()), [s.lamps, NONE, s.fire], [s.ring, s.crown], s.spots);
         // A corridor is lit from both ends: by its room's lamps and by
         // the parent's.
         let parent = path.parent().and_then(|p| explorer.spawned.get(p));
@@ -1292,6 +1327,9 @@ struct Builder {
     /// The room's lamps, if they hang in a ring, and the spotlights on its
     /// pile of commits.
     ring: Option<RingLight>,
+    /// A second ring of lamps: the one that hangs from the dome of a grand
+    /// rotunda.
+    crown: Option<RingLight>,
     spots: Vec<Spot>,
     labels: Vec<(Vec3, String, LabelStyle)>,
     /// Where the fireplace's light goes, if the room has one.
@@ -1628,6 +1666,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         quads: Vec::new(),
         solids: Vec::new(),
         ring: None,
+        crown: None,
         spots: Vec::new(),
         labels: Vec::new(),
         fire: None,
@@ -2056,6 +2095,7 @@ fn spawn_room(
         quads,
         solids,
         ring,
+        crown,
         spots,
         labels,
         fire,
@@ -2264,6 +2304,7 @@ fn spawn_room(
     }
     pictures::spawn(commands, assets, l, floors, meshes, room_slot);
     machinery::spawn(commands, assets, l, place, root, meshes, room_slot, room_height(floors));
+    grand::spawn(commands, assets, l, meshes, room_slot);
     if let Some(boxes) = crumbling {
         dust::spawn(commands, assets, mesh_assets, l, floors, &boxes, meshes, room_slot);
     }
@@ -2341,6 +2382,7 @@ fn spawn_room(
         }
     };
     let ring = ring.map_or([[0.0; 4]; 2], |ring| ring.rows(place));
+    let crown = crown.map_or([[0.0; 4]; 2], |ring| ring.rows(place));
     let spots = spot_rows(&spots, &layers, place);
     let fire = fire.map_or([[0.0; 4]; 2], |at| {
         // A phase, so neighbouring fires don't flicker in step.
@@ -2409,6 +2451,7 @@ fn spawn_room(
         lamps,
         fire,
         ring,
+        crown,
         spots,
         layers: layers.into_iter().flatten().collect(),
         room_slot,
@@ -3332,6 +3375,12 @@ mod tests {
             needle: Handle::default(),
             void: Handle::default(),
             drum: Handle::default(),
+            plaster: Handle::default(),
+            coffer: Handle::default(),
+            umber: Handle::default(),
+            rosette: Handle::default(),
+            water: Handle::default(),
+            spray: Handle::default(),
         }
     }
 
@@ -3616,6 +3665,80 @@ mod tests {
             }
             let pile = l.pile.as_ref().unwrap();
             assert!(blocked(pile.centre) && !blocked(pile.centre + Vec3::X * (pile.radius + 0.7)));
+        }
+    }
+
+    /// A grand rotunda is closed all round as well; its fountain is
+    /// solid, with room to walk round it; its stairs can be walked up from
+    /// the foot, and not into from the side; and its lamps are in it.
+    #[test]
+    fn grand_rotundas_can_be_walked() {
+        for rooms in [0, 5, 12, 20, 30] {
+            let l = layout::tests::grand_room(30, rooms);
+            let shape = l.round.as_ref().expect("not round");
+            let grand = shape.grand.expect("not grand");
+            let (b, lights) = build_room(&test_assets(), &l, Place::IDENTITY, l.floors);
+            assert!(lights.is_empty());
+            let finite = |tf: &Transform| tf.translation.is_finite() && tf.scale.is_finite() && tf.rotation.is_finite();
+            assert!(b.meshes.iter().chain(&b.corridor).all(|(tf, _)| finite(tf)));
+            assert!(b.quads.iter().all(|(q, _)| q.corners.iter().chain(&q.normals).all(|v| v.is_finite())));
+            // Faces know which way they face.
+            assert!(b.quads.iter().all(|(q, _)| q.normals.iter().all(|n| (n.length() - 1.0).abs() < 1e-3)));
+            for ring in [b.ring, b.crown] {
+                let ring = ring.expect("no lamps");
+                assert!(ring.count > 0 && ring.count <= 16);
+                for i in 0..ring.count {
+                    assert!(l.contains(ring.at(i), l.floors), "{rooms} rooms: a lamp outside");
+                }
+            }
+            let blocked = |p: Vec3| {
+                b.solids.iter().any(|s| {
+                    let q = s.frame.to_local(p);
+                    let (q, min, max) = (q.xz(), s.min.xz() - 0.3, s.max.xz() + 0.3);
+                    s.max.y > p.y - s.frame.pos.y + 0.6
+                        && s.min.y < p.y - s.frame.pos.y + 1.9
+                        && q.cmpgt(min).all()
+                        && q.cmplt(max).all()
+                })
+            };
+            for level in 0..l.floors {
+                let y = level as f32 * FLOOR_H;
+                let doors: Vec<Place> = l.doors.iter().filter(|d| d.floor == level).map(Door::frame).collect();
+                for i in 0..1440 {
+                    let bearing = i as f32 / 1440.0 * std::f32::consts::TAU;
+                    let p = shape.centre + bearing_dir(bearing) * (shape.radius - 0.02) + Vec3::Y * y;
+                    let in_door = doors.iter().any(|d| d.to_local(p).x.abs() < DOOR_W / 2.0);
+                    assert!(in_door || blocked(p), "{rooms} rooms, floor {level}: a way out at {bearing}");
+                    // And all round the fountain, past the plinth in
+                    // front of it.
+                    let p = shape.centre + bearing_dir(bearing) * (FOUNTAIN_R + 2.1);
+                    assert!(!blocked(p), "{rooms} rooms: no way round the fountain at {bearing}");
+                    assert!(blocked(shape.centre + bearing_dir(bearing) * (FOUNTAIN_R - 0.5)), "{rooms} rooms: into the fountain");
+                }
+                for d in &doors {
+                    for z in [0.5, 0.0, -0.15, -WALL_T] {
+                        assert!(!blocked(d.apply(Vec3::new(0.0, 0.0, z))), "{rooms} rooms, floor {level}: doorway blocked");
+                    }
+                }
+            }
+            for flight in shape.grand_flights(l.floors) {
+                let hw = grand.flight_w / 2.0;
+                for i in 0..=60 {
+                    // Up the flight and on to the gallery, in the middle
+                    // of it and near its sides.
+                    let z = GRAND_RUN + 1.0 - (GRAND_RUN + 2.5) * i as f32 / 60.0;
+                    let y = FLOOR_H * (1.0 - z / GRAND_RUN).clamp(0.0, 1.0);
+                    for x in [0.0, hw - 0.6, 0.6 - hw] {
+                        assert!(!blocked(flight.apply(Vec3::new(x, y, z))), "{rooms} rooms: stairs blocked at {z}");
+                    }
+                    // Not on or off it sideways, on the ground or on it.
+                    for y in [0.0, y] {
+                        assert!(blocked(flight.apply(Vec3::new(hw, y, z.clamp(0.0, GRAND_RUN)))), "{rooms} rooms: a way in at the side");
+                    }
+                }
+                // Nor into it from behind, under the gallery.
+                assert!(blocked(flight.apply(Vec3::new(0.0, 0.0, -0.1))));
+            }
         }
     }
 
