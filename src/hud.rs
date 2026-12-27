@@ -11,6 +11,7 @@ use crate::gitlog;
 use crate::imageview::ImagePreview;
 use crate::markdown::{self, Content, Span};
 use crate::player::{LookTarget, Player, Preview};
+use crate::plant;
 use crate::procfs;
 use crate::world::{CommitsLabel, Explorer, InteractKind, Interactable, VisibleRooms, WorldLabel};
 
@@ -710,6 +711,13 @@ fn update_target_text(
         ),
         _ if fsread::device(&e.path).is_some() => {
             format!("{}{link}\nspecial file\n[E] read", e.name)
+        }
+        // A disk of the machine hall says what it holds.
+        _ if plant::Hall::of(e.path.parent().unwrap_or(&e.path)) == Some(plant::Hall::Dev)
+            && plant::disk_bytes(&e.name).is_some() =>
+        {
+            let bytes = plant::disk_bytes(&e.name).unwrap_or(0);
+            format!("{}{link}\ndisk - {}", e.name, fsread::human_size(bytes))
         }
         _ => format!("{}{link}\nspecial file", e.name),
     };

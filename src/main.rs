@@ -29,6 +29,7 @@ mod pcb;
 mod pdfview;
 mod perf;
 mod pile;
+mod plant;
 mod player;
 mod procfs;
 mod videoview;

@@ -46,7 +46,8 @@
 //! (see `engine.rs`), the canvases of its pictures, which are blank
 //! until their images are loaded (see `pictures.rs`), and the flecks that
 //! come off the rooms in a folder for temporary files and their books
-//! (see `dust.rs`).
+//! (see `dust.rs`). The moving parts of the machines in the halls of
+//! machinery are entities of their own as well (see `machinery.rs`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -71,6 +72,7 @@ use crate::player::{EYE_HEIGHT, Player};
 mod dust;
 mod engine;
 mod htop;
+mod machinery;
 mod pictures;
 mod rotunda;
 mod shadow;
@@ -116,6 +118,8 @@ const ARCH_FACETS: usize = 12;
 const LABEL_RANGE: f32 = 16.0;
 /// The same for the names on the engine room's racks.
 const PLATE_RANGE: f32 = 5.0;
+/// The same for what the gauges of the boiler room read.
+const GAUGE_RANGE: f32 = 10.0;
 /// Most edges of a window outline passed to the shader; longer outlines
 /// lose their shortest edges, which only makes the window larger.
 const MAX_EDGES: usize = 11;
@@ -208,6 +212,7 @@ impl Plugin for WorldPlugin {
                     animate_fires,
                     dust::animate,
                     htop::update,
+                    machinery::animate,
                     pictures::load.after(stream_rooms),
                     pictures::animate,
                 )
@@ -630,6 +635,19 @@ struct Assets3d {
     gilt: Mat,
     blank: Mat,
     canvas: Handle<Mesh>,
+    /// The machines of the halls of machinery (see `machinery.rs`): bare
+    /// and painted metal, copper and brass, the face of a dial and its
+    /// red needle, and the black of a pit with nothing in it.
+    steel: Mat,
+    cast: Mat,
+    copper: Mat,
+    brass: Mat,
+    dial: Mat,
+    needle: Mat,
+    void: Mat,
+    /// A cylinder one metre high and across, standing on its end about
+    /// the origin: whatever is round is made of it.
+    drum: Handle<Mesh>,
 }
 
 /// Degrees of hue the random devices' books turn through per second.
@@ -715,6 +733,14 @@ fn setup_assets(
         gilt: mat(Color::srgb(0.62, 0.45, 0.14), 0.4),
         blank: mat(Color::srgb(0.86, 0.83, 0.75), 0.95),
         canvas: meshes.add(pictures::canvas_mesh()),
+        steel: mat(Color::srgb(0.62, 0.64, 0.66), 0.35),
+        cast: mat(Color::srgb(0.13, 0.2, 0.18), 0.55),
+        copper: mat(Color::srgb(0.72, 0.38, 0.2), 0.4),
+        brass: mat(Color::srgb(0.78, 0.6, 0.25), 0.35),
+        dial: mat(Color::srgb(0.92, 0.9, 0.82), 0.8),
+        needle: mat(Color::srgb(0.7, 0.05, 0.04), 0.5),
+        void: mat(Color::BLACK, 1.0),
+        drum: meshes.add(Mesh::from(Cylinder::new(0.5, 1.0))),
     };
     let assets = Assets3d {
         screen: add(htop::material(assets.screen_image.clone())),
@@ -1642,12 +1668,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
 
     // Floor and ceiling.
     if !round {
-        b.block(
-            Vec3::new(-hw - t, -0.1, z_n),
-            Vec3::new(hw + t, 0.0, z_s),
-            &assets.floor,
-            false,
-        );
+        machinery::floor(&mut b, assets, l, (-hw - t, z_n), (hw + t, z_s));
         b.block(
             Vec3::new(-hw - t, top, z_n),
             Vec3::new(hw + t, top + 0.1, z_s),
@@ -1739,6 +1760,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     }
     engine::bases(&mut b, assets, l);
     htop::case(&mut b, assets, l, top);
+    machinery::build(&mut b, assets, l);
     // Galleries around the open centre on the upper floors.
     // Railings along the edges of the open centre.
     let a = l.atrium_half();
@@ -2241,6 +2263,7 @@ fn spawn_room(
         htop::spawn(commands, assets, mesh_assets, l, meshes, room_slot, room_height(floors));
     }
     pictures::spawn(commands, assets, l, floors, meshes, room_slot);
+    machinery::spawn(commands, assets, l, place, root, meshes, room_slot, room_height(floors));
     if let Some(boxes) = crumbling {
         dust::spawn(commands, assets, mesh_assets, l, floors, &boxes, meshes, room_slot);
     }
@@ -2425,6 +2448,13 @@ fn spawn_label(commands: &mut Commands, room: &Path, anchor: Vec3, text: String,
             Color::srgba(0.0, 0.0, 0.0, 0.6),
             None,
             PLATE_RANGE,
+        ),
+        LabelStyle::Gauge => (
+            11.0,
+            Color::srgb(0.95, 0.8, 0.5),
+            Color::srgba(0.0, 0.0, 0.0, 0.6),
+            None,
+            GAUGE_RANGE,
         ),
     };
     commands
@@ -3294,6 +3324,14 @@ mod tests {
             gilt: Handle::default(),
             blank: Handle::default(),
             canvas: Handle::default(),
+            steel: Handle::default(),
+            cast: Handle::default(),
+            copper: Handle::default(),
+            brass: Handle::default(),
+            dial: Handle::default(),
+            needle: Handle::default(),
+            void: Handle::default(),
+            drum: Handle::default(),
         }
     }
 

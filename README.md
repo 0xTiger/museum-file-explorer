@@ -56,6 +56,12 @@ Files that usually hold secrets (`.env`, `*.pem`, `*.key`, `id_rsa` and the like
 
 PDFs are untidy stacks of paper on the shelves; `E` shows one a page at a time, and `[` and `]` turn the pages.
 
+On Linux, three system folders are halls of machinery rather than libraries:
+
+- `/dev`: disks are cabinets with spinning platters, more and larger ones the more the disk holds; `console`, `tty`, `tty0` and `ptmx` are teletypes; `null` is a pit in the floor.
+- `/boot`: each kernel image is an engine, and the one you booted is running.
+- `/sys`: a boiler room, with gauges showing live temperatures, fan speeds and battery charge from the machine's sensors.
+
 Videos are tapes on the shelves; playing one needs [`ffmpeg`](https://ffmpeg.org) to be installed (and on the `PATH`).
 
 ## Config

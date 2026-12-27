@@ -133,6 +133,12 @@ pub fn scan_dir<'a>(
     }))
 }
 
+/// The entry at `path`, whatever folder it is in.
+pub fn entry_at(path: &Path) -> FsEntry {
+    let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
+    read_entry(path.to_path_buf(), name)
+}
+
 fn read_entry(path: PathBuf, name: String) -> FsEntry {
     let link_meta = fs::symlink_metadata(&path).ok();
     let is_symlink = link_meta.as_ref().is_some_and(|m| m.file_type().is_symlink());

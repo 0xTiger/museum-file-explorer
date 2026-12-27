@@ -76,6 +76,12 @@
 //! [`BAY_LEVELS`] processes of the same name, one above the other. The
 //! room always has at least two floors, for the height: a screen hangs
 //! from its ceiling (see `world/htop.rs`).
+//!
+//! `/dev`, `/boot` and `/sys` (on Linux) are halls of machinery: some of
+//! what is in them stands on the floor as machines ("fixtures") instead of
+//! on the shelves as books, in the middle of the room where the
+//! freestanding bookcases would be. Which, and where, is the business of
+//! `plant.rs`.
 
 use std::collections::HashSet;
 use std::f32::consts::FRAC_PI_2;
@@ -88,6 +94,7 @@ use crate::fsread::{self, EntryKind, FsEntry};
 use crate::gitlog;
 use crate::perf;
 use crate::pile::Heap;
+use crate::plant::{self, Fixture};
 use crate::procfs;
 
 pub const WALL_T: f32 = 0.3;
@@ -1128,6 +1135,9 @@ pub enum LabelStyle {
     /// The name on a rack in the engine room: small, and only
     /// read from close by.
     Plate,
+    /// What a gauge in the boiler room reads: as small, but read from as
+    /// far away as the board of gauges can be made out.
+    Gauge,
 }
 
 /// A floating label at a point in the room (local).
@@ -1191,6 +1201,9 @@ pub struct RoomLayout {
     /// the middle of each one's footprint on the floor, its front towards
     /// +z of its frame, nearest the entrance first. Empty in other rooms.
     pub bays: Vec<Place>,
+    /// The machines on the floor of a hall of machinery (see `plant.rs`).
+    /// Empty in other rooms.
+    pub fixtures: Vec<Fixture>,
 }
 
 impl RoomLayout {
@@ -1227,6 +1240,7 @@ impl RoomLayout {
             pile: None,
             statues: Vec::new(),
             bays: Vec::new(),
+            fixtures: Vec::new(),
         }
     }
 
@@ -1538,7 +1552,8 @@ struct DoorPlan {
     /// its radius.
     pile: Option<(f32, f32)>,
     /// Whether the room is an engine room, whose floor is kept for the
-    /// racks (see [`engine_bays`]) instead of freestanding bookcases.
+    /// racks (see [`engine_bays`]) instead of freestanding bookcases, or a
+    /// hall of machinery, whose floor is kept for its fixtures.
     engine: bool,
 }
 
@@ -1958,6 +1973,17 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
     });
     timing.note(|| format!("{} pictures", pictures.len()));
     drop(timing);
+
+    // A hall of machinery: what stands on its floor instead of on its
+    // shelves. Not in a repository, whose heap of commits wants the floor,
+    // nor in a rotunda.
+    let hall = plant::Hall::of(path).filter(|_| log.is_none() && pictures.len() <= ROTUNDA_PICTURES);
+    let (fixtures, hall_depth) = plant::arrange(match hall {
+        Some(plant::Hall::Dev) => plant::dev_items(&mut files, plant::disk_bytes),
+        Some(plant::Hall::Boot) => plant::boot_items(&mut files, plant::kernel_release().as_deref()),
+        Some(plant::Hall::Sys) => plant::sys_items(plant::sensors()),
+        None => Vec::new(),
+    });
     let _timing = perf::span("place everything");
 
     // Keep forced rooms (ancestors of the start directory) when truncating.
@@ -2073,7 +2099,7 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
         pile: heap
             .as_ref()
             .map(|h| (-(PILE_PLINTH_Z + PLINTH_HALF.y + PILE_GAP + h.radius), h.radius)),
-        engine,
+        engine: engine || hall.is_some(),
     };
     let bays_wanted = if engine {
         let taken: usize = processes.values().map(|n| n.div_ceil(BAY_LEVELS)).sum();
@@ -2087,7 +2113,8 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
         // The stairwell is between the second and third doorways of the
         // west wall, whether those are there or not.
         .max(if floors > 1 { (DOORS_PER_FLOOR / 2) as f32 * SIDE_SLOT + 2.0 * SIDE_MARGIN } else { 0.0 })
-        .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z));
+        .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z))
+        .max(hall_depth);
 
     // The room is made deeper until its bookcases hold all the books, what
     // they leave free has room for all the pictures (and an engine
@@ -2109,9 +2136,10 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
             .unwrap()
     };
     // Multi-floor rooms are always wide, so the stairs are not too steep,
-    // and so are engine rooms, for their rows of racks.
+    // and so are engine rooms, for their rows of racks, and halls of
+    // machinery.
     let first_w = match plan.pile {
-        _ if floors > 1 || engine => MAX_ROOM_W,
+        _ if floors > 1 || engine || hall.is_some() => MAX_ROOM_W,
         Some(_) => PILE_ROOM_W,
         None => MIN_ROOM_W,
     };
@@ -2176,6 +2204,7 @@ fn compute_timed(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>)
             pos: Vec3::new(0.0, 0.0, plinth_z(depth, &plan)),
         }),
         bays: if engine { engine_bays(width, depth) } else { Vec::new() },
+        fixtures,
         ..common
     };
     if let (Some(stats), Some(heap), Some((z, _))) = (&stats, &heap, plan.pile) {
@@ -2748,6 +2777,39 @@ pub mod tests {
                             rooms[j].0
                         );
                     }
+                }
+            }
+        }
+    }
+
+    /// The machines of the halls of machinery (those of this machine that
+    /// can be read) stand inside their room, clear of its bookcases, of
+    /// the doorways and of the way in, and the files they stand for are
+    /// not books as well.
+    #[test]
+    fn fixtures_keep_clear_of_bookcases_and_doorways() {
+        for dir in ["/dev", "/boot", "/sys"].map(Path::new) {
+            if plant::Hall::of(dir).is_none() || fsread::read_dir(dir).is_err() {
+                continue;
+            }
+            let l = compute(dir, false, &HashSet::new());
+            assert!(!l.fixtures.is_empty() || dir != Path::new("/sys"), "{dir:?} has no boiler");
+            let units: Vec<Aabb> = l.units.iter().map(unit_box).collect();
+            for f in &l.fixtures {
+                let half = f.kind.half();
+                let b = f.place.aabb(Vec3::new(-half.x, 0.0, -half.z), half);
+                assert!(b.min.x > -l.width / 2.0 && b.max.x < l.width / 2.0, "{dir:?}: {b:?}");
+                assert!(b.min.z > -l.depth && b.max.z < -DOOR_W, "{dir:?}: {b:?}");
+                assert!(units.iter().all(|u| !overlaps(u, &b)), "{dir:?}: {b:?} in a bookcase");
+                // A metre of floor in front of every doorway on its floor.
+                for door in l.doors.iter().filter(|d| d.floor == 0) {
+                    let reach = Vec3::new(DOOR_W / 2.0, 0.0, DOOR_W / 2.0);
+                    let way = door.point - door.outward * 0.5;
+                    let way = Aabb { min: way - reach, max: way + reach + Vec3::Y * DOOR_H };
+                    assert!(!overlaps(&way, &b), "{dir:?}: {b:?} at the doorway of {}", door.entry.name);
+                }
+                if let Some(entry) = &f.entry {
+                    assert!(l.books.iter().all(|book| book.entry.path != entry.path), "{dir:?}: {}", entry.name);
                 }
             }
         }
