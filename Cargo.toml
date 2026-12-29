@@ -21,6 +21,9 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "scene",
     "tonemapping_luts",
     "audio-all-formats",
+    # The textures of glTF models (PNG is on already).
+    "jpeg",
+    "webp",
 ] }
 
 # Not used directly: turns on winit's `wayland-dlopen` for Bevy's copy (Cargo

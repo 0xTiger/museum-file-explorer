@@ -338,6 +338,20 @@ pub fn broken_link_preview(path: &Path) -> String {
     format!("<broken symbolic link>\n\npoints to: {target}\n{why}")
 }
 
+/// Model files larger than this stay books: they are not loaded to be
+/// shown.
+pub const MAX_MODEL_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Whether a file name has the extension of a 3D model that can be shown:
+/// glTF, as text (`.gltf`) or binary (`.glb`).
+pub fn is_model(name: &str) -> bool {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "gltf" | "glb")
+}
+
 /// Image files larger than this are not previewed.
 pub const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 

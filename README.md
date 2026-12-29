@@ -64,6 +64,8 @@ On Linux, three system folders are halls of machinery rather than libraries:
 - `/boot`: each kernel image is an engine, and the one you booted is running.
 - `/sys`: a boiler room, with gauges showing live temperatures, fan speeds and battery charge from the machine's sensors.
 
+glTF models (`.gltf` and `.glb`) are shown as what they are, each standing on a plinth, scaled to fit. A folder with three or more of them is a sculpture hall: a square room with a floor of marble squares, the plinths (up to 100 of them) evenly spaced in a grid in the middle, and the bookcases round the walls. With fewer, or in a room that is special already (a repository's, say), up to 12 stand against the wall. Models over 64 MiB stay books.
+
 Videos are tapes on the shelves; playing one needs [`ffmpeg`](https://ffmpeg.org) to be installed (and on the `PATH`).
 
 ## Config

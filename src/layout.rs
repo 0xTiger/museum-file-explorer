@@ -77,6 +77,22 @@
 //! fountain, one from the east and one from the west. See [`round_room`]
 //! and [`Grand`]; it is built by `world/grand.rs`.
 //!
+//! glTF models (`.gltf`, `.glb`) are not books but the things they are
+//! models of, each on a plinth of its own (see [`Model`]). A folder with
+//! [`HALL_MODELS`] or more of them is a sculpture hall: a square room with
+//! a floor of marble squares, the plinths (of up to [`MAX_MODELS`] models)
+//! evenly spaced in a square grid in the middle of it, and bookcases only
+//! along its walls; its README's plinth is beside the entrance. The hall
+//! is as large as the grid needs, or the
+//! doorways, or the books; in a hall larger than the grid needs, the
+//! plinths stand further apart, up to [`HALL_MAX_PITCH`]. Elsewhere (with
+//! fewer models, or in a room that is special for another reason: a
+//! repository's, the root's, the engine room, a hall of machinery) the
+//! plinths of up to [`WALL_MODELS`] models stand against the wall where
+//! bookcases would, those facing the entrance first (see
+//! [`wall_plinths`]); any more stay books. A folder with models in it is
+//! always a room, never a bookcase.
+//!
 //! `/proc` (on Linux) is an engine room: the folders of the processes are
 //! not doorways, of which there would be hundreds, but machines in racks
 //! standing in rows down the room where the freestanding bookcases would
@@ -206,6 +222,32 @@ pub const PLINTH_H: f32 = 1.0;
 /// Free floor kept between the plinth and freestanding bookcases: beside it
 /// (along a row), and in front of and behind it.
 const PLINTH_CLEARANCE: Vec2 = Vec2::new(0.8, 0.7);
+
+/// Half the side of the square plinth a model stands on, and its height.
+pub const MODEL_PLINTH_HALF: f32 = 0.38;
+pub const MODEL_PLINTH_H: f32 = 0.95;
+/// What a model on its plinth is made to fit in: how wide (and deep) it
+/// is at most, and how high.
+pub const MODEL_BOX: Vec2 = Vec2::new(1.0, 1.25);
+/// Most models a room shows as such: the plinths of a sculpture hall.
+pub const MAX_MODELS: usize = 100;
+/// A folder with this many models or more is a sculpture hall.
+pub const HALL_MODELS: usize = 3;
+/// Most models that stand against the wall of a room that isn't a
+/// sculpture hall.
+pub const WALL_MODELS: usize = 12;
+/// A sculpture hall: from its walls to the middle of the nearest plinths,
+/// and from the middle of one plinth to the next, at least and at most.
+const HALL_MARGIN: f32 = 3.0;
+const HALL_PITCH: f32 = 2.4;
+pub const HALL_MAX_PITCH: f32 = 4.5;
+/// Where a sculpture hall's README's plinth stands: so far to the right
+/// of who comes in, and so far inside, in front of the grid and out of
+/// the way in.
+const HALL_README: Vec2 = Vec2::new(1.6, 1.5);
+/// Between the wall and the plinth of a model that stands against it:
+/// room for a model wider than its plinth.
+const MODEL_WALL_GAP: f32 = 0.14;
 
 /// z of the plinth, which stands on the room's centre line: level with the
 /// first side doorways if the room has any, else halfway down the room.
@@ -1155,6 +1197,14 @@ pub struct Readme {
     pub pos: Vec3,
 }
 
+/// A glTF model, standing on a plinth instead of on a shelf.
+pub struct Model {
+    pub entry: FsEntry,
+    /// The middle of the plinth's footprint on the floor (local); the
+    /// model faces along its +z.
+    pub place: Place,
+}
+
 /// Alpha that marks a box of [`RoomLayout::paint`] as one a glint sweeps
 /// across. Must match `GLINT_ALPHA` in `portal_clip.wesl`, which draws it.
 pub const GLINT_ALPHA: f32 = 0.5;
@@ -1248,6 +1298,11 @@ pub struct RoomLayout {
     /// one's footprint on the (ground) floor, its faces towards ±z.
     pub stands: Vec<Place>,
     pub readme: Option<Readme>,
+    /// The models on their plinths.
+    pub models: Vec<Model>,
+    /// Whether the room is a sculpture hall (see the module docs), which
+    /// has a floor of marble squares.
+    pub sculpture: bool,
     pub shelf_dirs: usize,
     pub books_not_shown: usize,
     pub rooms_not_shown: usize,
@@ -1305,6 +1360,8 @@ impl RoomLayout {
             pictures: Vec::new(),
             stands: Vec::new(),
             readme: None,
+            models: Vec::new(),
+            sculpture: false,
             shelf_dirs: 0,
             books_not_shown: 0,
             rooms_not_shown: 0,
@@ -1840,6 +1897,74 @@ fn engine_bays(width: f32, depth: f32) -> Vec<Place> {
     bays
 }
 
+/// How near the middle of a model's plinth against the wall the middle of
+/// a bookcase can't be: less than from there to the slots beside its own.
+const PLINTH_REACH: f32 = 1.0;
+
+/// Takes the slots of `count` wall bookcases of the ground floor for the
+/// plinths of models instead, and gives where those stand: the slots
+/// nearest the far end of the room (which is `depth` long), so the models
+/// face whoever comes in. `facets` (a round room's: which facet each slot
+/// is on) loses what the slots lose. `None` if there are too few slots.
+fn wall_plinths(
+    slots: &mut Vec<(UnitKind, Place)>,
+    mut facets: Option<&mut Vec<Option<usize>>>,
+    count: usize,
+    depth: f32,
+) -> Option<Vec<Place>> {
+    let far = Vec3::new(0.0, 0.0, -depth);
+    let out_from_wall = MODEL_WALL_GAP + MODEL_PLINTH_HALF - UnitKind::Wall.depth() / 2.0;
+    let mut plinths = Vec::with_capacity(count);
+    for _ in 0..count {
+        let (i, _) = slots
+            .iter()
+            .enumerate()
+            .filter(|(_, (kind, p))| *kind == UnitKind::Wall && floor_at(p.pos.y) == 0)
+            .min_by(|a, b| a.1.1.pos.distance(far).total_cmp(&b.1.1.pos.distance(far)))?;
+        let plinth = slots[i].1.compose(Place::new(Vec3::Z * out_from_wall, 0));
+        // Its own slot goes, and with it any that what stands out from the
+        // wall here would be in the way of: the one round a corner.
+        for j in (0..slots.len()).rev() {
+            let (kind, p) = slots[j];
+            let near = kind == UnitKind::Wall && floor_at(p.pos.y) == 0 && p.pos.distance(plinth.pos) < PLINTH_REACH;
+            if j == i || near {
+                slots.remove(j);
+                if let Some(facets) = facets.as_mut().filter(|f| j < f.len()) {
+                    facets.remove(j);
+                }
+            }
+        }
+        plinths.push(plinth);
+    }
+    Some(plinths)
+}
+
+/// Columns of a sculpture hall's grid of `count` plinths: as many as
+/// there are rows, or one more.
+fn hall_columns(count: usize) -> usize {
+    (1..).find(|n| n * n >= count).unwrap()
+}
+
+/// Where the plinths of `count` models stand in a sculpture hall `side`
+/// long and wide: in a square grid about the middle of it, as far apart
+/// one way as the other, row by row from the entrance and each row from
+/// the left. A last row that isn't full is in the middle of the hall's
+/// width. The models face the entrance.
+fn hall_grid(side: f32, count: usize) -> Vec<Place> {
+    let columns = hall_columns(count);
+    let rows = count.div_ceil(columns);
+    let pitch = ((side - 2.0 * HALL_MARGIN) / (columns.max(2) - 1) as f32).clamp(HALL_PITCH, HALL_MAX_PITCH);
+    (0..count)
+        .map(|i| {
+            let (row, column) = (i / columns, i % columns);
+            let in_row = if row + 1 == rows { count - row * columns } else { columns };
+            let x = (column as f32 - (in_row - 1) as f32 / 2.0) * pitch;
+            let z = -side / 2.0 + ((rows - 1) as f32 / 2.0 - row as f32) * pitch;
+            Place::new(Vec3::new(x, 0.0, z), 0)
+        })
+        .collect()
+}
+
 /// The floor that something at height `y` in a room is on.
 pub fn floor_at(y: f32) -> usize {
     ((y + 0.01) / FLOOR_H) as usize
@@ -1917,13 +2042,14 @@ fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> C
     }
 
     let (mut dirs, top_files): (Vec<_>, Vec<_>) = children.into_iter().partition(|c| c.is_dir);
-    // Pictures want walls to hang on.
-    if top_files.len() > SHELF_DIR_MAX_FILES || top_files.iter().any(|c| fsread::is_image(&c.name)) {
+    // Pictures want walls to hang on, and models a floor to stand on.
+    let shown = |name: &str| fsread::is_image(name) || fsread::is_model(name);
+    if top_files.len() > SHELF_DIR_MAX_FILES || top_files.iter().any(|c| shown(&c.name)) {
         return Child::Room(e);
     }
     // One level of subfolders is fine, as long as they hold only files.
     // Each is read only until it is known not to do: no further than the
-    // first folder or picture in it, or the file that is one too many.
+    // first folder, picture or model in it, or the file that is one too many.
     dirs.sort_by_key(|c| c.name.to_lowercase());
     let mut files = top_files.len();
     let mut sub_files = Vec::new();
@@ -1937,7 +2063,7 @@ fn classify(e: &FsEntry, show_hidden: bool, always_show: &HashSet<PathBuf>) -> C
         let mut found = Vec::new();
         for s in sub {
             files += 1;
-            if s.is_dir || fsread::is_image(&s.name) || files > SHELF_DIR_MAX_FILES {
+            if s.is_dir || shown(&s.name) || files > SHELF_DIR_MAX_FILES {
                 return Child::Room(e);
             }
             found.push(s);
@@ -2081,6 +2207,27 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
     timing.note(|| format!("{} pictures", pictures.len()));
     drop(timing);
 
+    // Models stand on plinths: in a grid in the middle of a sculpture
+    // hall, if there are enough of them and the room isn't special
+    // already; else a few against the wall.
+    let is_model = |f: &FsEntry| {
+        f.kind == EntryKind::File && f.size <= fsread::MAX_MODEL_BYTES && fsread::is_model(&f.name)
+    };
+    let sculpture = !root
+        && log.is_none()
+        && !engine
+        && plant::Hall::of(path).is_none()
+        && files.iter().filter(|f| is_model(f)).count() >= HALL_MODELS;
+    let most = if sculpture { MAX_MODELS } else { WALL_MODELS };
+    let mut models: Vec<FsEntry> = Vec::new();
+    files.retain(|f| {
+        let stands = models.len() < most && is_model(f);
+        if stands {
+            models.push(f.clone());
+        }
+        !stands
+    });
+
     // A hall of machinery: what stands on its floor instead of on its
     // shelves. Not in a repository, whose heap of commits wants the floor,
     // nor in a rotunda.
@@ -2113,6 +2260,7 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
         .iter()
         .chain(&readme)
         .chain(pictures.iter().map(|(f, _)| f))
+        .chain(&models)
         .chain(shelves.iter().flat_map(|(_, f)| f))
         .filter_map(|f| f.modified)
         .map(|m| now.duration_since(m).map_or(0.0, |d| d.as_secs_f32() / 86400.0))
@@ -2145,6 +2293,7 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
     // What is common to rooms of every shape.
     let common = RoomLayout {
         has_entrance,
+        sculpture,
         shelf_dirs: shelves.len(),
         books_not_shown: not_shown,
         rooms_not_shown,
@@ -2153,15 +2302,17 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
         ..RoomLayout::blank(path)
     };
     // The commits, in a heap. All but small repositories get a round room
-    // for it, and so does any room with many pictures.
+    // for it, and so does any room with many pictures that isn't a
+    // sculpture hall.
     let heap = stats.as_ref().map(|s| Heap::new(s.commits.len(), &path.to_string_lossy()));
     let repo = stats.as_deref().zip(heap.as_ref());
     let size = stats.as_ref().map(|s| gitlog::RepoSize::of(s.count));
     // The root of the filesystem is a grand rotunda, unless it is a
     // repository, whose heap of commits wants the middle of the room.
     let grand = root && stats.is_none();
-    if grand || size.is_some_and(|s| s != gitlog::RepoSize::Small) || pictures.len() > ROTUNDA_PICTURES {
-        return round_room(common, rooms, &groups, &pictures, readme, repo, size, grand);
+    let rotunda = pictures.len() > ROTUNDA_PICTURES && !sculpture;
+    if grand || size.is_some_and(|s| s != gitlog::RepoSize::Small) || rotunda {
+        return round_room(common, rooms, &groups, &pictures, models, readme, repo, size, grand);
     }
 
     // Many subfolders: stack the doorways into floors (east and west walls
@@ -2205,11 +2356,13 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
         upper: (1..floors).map(|f| (doors_z(f, 0), doors_z(f, 1))).collect(),
         stairs: floors > 1,
         hearth: has_hearth(path),
-        plinth: readme.is_some(),
+        // A sculpture hall's README is beside its entrance, and nothing
+        // else stands on its floor but the grid.
+        plinth: readme.is_some() && !sculpture,
         pile: heap
             .as_ref()
             .map(|h| (-(PILE_PLINTH_Z + PLINTH_HALF.y + PILE_GAP + h.radius), h.radius)),
-        engine: engine || hall.is_some(),
+        engine: engine || hall.is_some() || sculpture,
     };
     let bays_wanted = if engine {
         let taken: usize = processes.values().map(|n| n.div_ceil(BAY_LEVELS)).sum();
@@ -2226,25 +2379,28 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
         .max(plan.pile.map_or(0.0, |(z, r)| r + PILE_BEYOND - z))
         .max(hall_depth);
 
-    // The room is made deeper until its bookcases hold all the books, what
-    // they leave free has room for all the pictures (and an engine
-    // room has the bays it wants): each step is room for one more bookcase
-    // along every wall and row.
-    let arrange = |width: f32| {
-        (0usize..)
-            .find_map(|step| {
-                let depth = min_depth + step as f32 * UNIT_W;
-                if engine && engine_bays(width, depth).len() < bays_wanted {
-                    return None;
-                }
-                let slots = bookcase_slots(width, depth, &plan);
-                let (units, books, used) = fill_slots(&groups, &slots)?;
-                let hung = hang_pictures(&pictures, &picture_tiers(&slots[used..], &[], false))?;
-                let hung = (pictures.iter().zip(&hung).map(|(p, spots)| flat_picture(p, spots)).collect::<Vec<_>>(), stands_of(&hung));
-                Some((depth, units, books, hung))
-            })
-            .unwrap()
+    // Whether a room so wide and deep has all it needs: bookcases that
+    // hold all the books, room on what they leave free for all the
+    // pictures, somewhere for the plinths of the models (and, in an engine
+    // room, the bays it wants). If so, what stands where.
+    let fit = |width: f32, depth: f32| {
+        if engine && engine_bays(width, depth).len() < bays_wanted {
+            return None;
+        }
+        let mut slots = bookcase_slots(width, depth, &plan);
+        let plinths = if sculpture {
+            hall_grid(depth, models.len())
+        } else {
+            wall_plinths(&mut slots, None, models.len(), depth)?
+        };
+        let (units, books, used) = fill_slots(&groups, &slots)?;
+        let hung = hang_pictures(&pictures, &picture_tiers(&slots[used..], &[], false))?;
+        let hung = (pictures.iter().zip(&hung).map(|(p, spots)| flat_picture(p, spots)).collect::<Vec<_>>(), stands_of(&hung));
+        Some((depth, units, books, hung, plinths))
     };
+    // The room is made deeper until it has: each step is room for one more
+    // bookcase along every wall and row.
+    let arrange = |width: f32| (0usize..).find_map(|step| fit(width, min_depth + step as f32 * UNIT_W)).unwrap();
     // Multi-floor rooms are always wide, so the stairs are not too steep,
     // and so are engine rooms, for their rows of racks, and halls of
     // machinery.
@@ -2253,13 +2409,28 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
         Some(_) => PILE_ROOM_W,
         None => MIN_ROOM_W,
     };
-    let (mut width, mut arranged) = (first_w, arrange(first_w));
-    // A room that books have made long is wide as well.
-    if arranged.0 > min_depth.max(12.0) && width < MAX_ROOM_W {
-        width = MAX_ROOM_W;
-        arranged = arrange(MAX_ROOM_W);
-    }
-    let (depth, units, books, (pictures, stands)) = arranged;
+    let (width, arranged) = if sculpture {
+        // A square, large enough for the grid, and made larger either way
+        // alike.
+        let grid = 2.0 * HALL_MARGIN + (hall_columns(models.len()) - 1) as f32 * HALL_PITCH;
+        let least = grid.max(min_depth).max(MIN_ROOM_W);
+        (0usize..)
+            .find_map(|step| {
+                let side = least + step as f32 * UNIT_W;
+                fit(side, side).map(|arranged| (side, arranged))
+            })
+            .unwrap()
+    } else {
+        let (mut width, mut arranged) = (first_w, arrange(first_w));
+        // A room that books have made long is wide as well.
+        if arranged.0 > min_depth.max(12.0) && width < MAX_ROOM_W {
+            width = MAX_ROOM_W;
+            arranged = arrange(MAX_ROOM_W);
+        }
+        (width, arranged)
+    };
+    let (depth, units, books, (pictures, stands), plinths) = arranged;
+    let models = models.into_iter().zip(plinths).map(|(entry, place)| Model { entry, place }).collect();
 
     // Doorways.
     let mut doors = Vec::new();
@@ -2311,8 +2482,13 @@ fn compute_as(path: &Path, show_hidden: bool, always_show: &HashSet<PathBuf>, ro
         stands,
         readme: readme.map(|entry| Readme {
             entry,
-            pos: Vec3::new(0.0, 0.0, plinth_z(depth, &plan)),
+            pos: if sculpture {
+                Vec3::new(HALL_README.x, 0.0, -HALL_README.y)
+            } else {
+                Vec3::new(0.0, 0.0, plinth_z(depth, &plan))
+            },
         }),
+        models,
         bays: if engine { engine_bays(width, depth) } else { Vec::new() },
         fixtures,
         ..common
@@ -2361,6 +2537,7 @@ fn round_room(
     rooms: Vec<FsEntry>,
     groups: &[(Option<String>, Vec<FsEntry>)],
     pictures: &[(FsEntry, (u32, u32))],
+    models: Vec<FsEntry>,
     readme: Option<FsEntry>,
     repo: Option<(&gitlog::Stats, &Heap)>,
     size: Option<gitlog::RepoSize>,
@@ -2496,9 +2673,12 @@ fn round_room(
     let mut floors = door_floors;
     let top_floors = if pictures.is_empty() || grand { door_floors } else { door_floors.max(MAX_GROWN_FLOORS) };
     let mut step = 0;
-    let (mut round, units, books, hung) = loop {
-        let (round, slots, facets) = build(radius, floors);
-        let hung = fill_slots(groups, &slots).and_then(|(units, books, used)| {
+    let (mut round, units, books, hung, plinths) = loop {
+        let (round, mut slots, mut facets) = build(radius, floors);
+        // The models' plinths stand against the wall, opposite the
+        // entrance.
+        let plinths = wall_plinths(&mut slots, Some(&mut facets), models.len(), 2.0 * radius);
+        let hung = plinths.is_some().then(|| fill_slots(groups, &slots)).flatten().and_then(|(units, books, used)| {
             let mut free = slots[used..].to_vec();
             let mut facets = facets.get(used..).unwrap_or_default().to_vec();
             facets.resize(free.len(), None);
@@ -2508,8 +2688,8 @@ fn round_room(
             }
             Some((units, books, hang_pictures(pictures, &picture_tiers(&free, &facets, repo.is_none() && !grand))?))
         });
-        if let Some((units, books, hung)) = hung {
-            break (round, units, books, hung);
+        if let (Some((units, books, hung)), Some(plinths)) = (hung, plinths) {
+            break (round, units, books, hung, plinths);
         }
         let upwards = radius >= TALL_MIN_R && floors < top_floors;
         if upwards && ![1, 4].contains(&(step % 5)) {
@@ -2596,6 +2776,7 @@ fn round_room(
         pictures,
         stands,
         readme: readme.map(|entry| Readme { entry, pos: centre + Vec3::Z * ring }),
+        models: models.into_iter().zip(plinths).map(|(entry, place)| Model { entry, place }).collect(),
         round: Some(round),
         ..common
     };
@@ -2883,7 +3064,8 @@ pub mod tests {
             let room = compute(dir, false, &always);
             // Round rooms, and the rooms about them, are another matter
             // (see `round_rooms_keep_their_doorways_apart`).
-            let odd = |l: &RoomLayout| l.round.is_some() || l.pending;
+            // and so are sculpture halls, which are as wide as round rooms.
+            let odd = |l: &RoomLayout| l.round.is_some() || l.pending || l.sculpture;
             if odd(&room) {
                 continue;
             }
@@ -4159,5 +4341,217 @@ pub mod tests {
             assert_eq!(l.doors.len(), 2);
         }
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A throwaway folder with `models` glTF models (some of them binary),
+    /// `images` images, `files` other files, a README if `readme`, and
+    /// `rooms` subfolders that each become a room, laid out.
+    fn model_room(models: usize, images: usize, files: usize, rooms: usize, readme: bool) -> RoomLayout {
+        let name = format!("fv3d-models-{models}-{images}-{files}-{rooms}-{readme}-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for i in 0..models {
+            std::fs::write(root.join(format!("m{i:03}.{}", if i % 4 == 3 { "GLB" } else { "gltf" })), "{}").unwrap();
+        }
+        for i in 0..images {
+            image::RgbaImage::new(300, 200).save(root.join(format!("p{i:03}.png"))).unwrap();
+        }
+        for i in 0..files {
+            std::fs::write(root.join(format!("f{i:04}.txt")), "x").unwrap();
+        }
+        if readme {
+            std::fs::write(root.join("README.md"), "# hello\n").unwrap();
+        }
+        for i in 0..rooms {
+            std::fs::create_dir_all(root.join(format!("d{i:02}/a/b"))).unwrap();
+        }
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        l
+    }
+
+    /// The box of a model's plinth, and of the model on it.
+    fn model_box(m: &Model) -> Aabb {
+        let half = (MODEL_BOX.x / 2.0).max(MODEL_PLINTH_HALF);
+        m.place.aabb(Vec3::new(-half, 0.0, -half), Vec3::new(half, MODEL_PLINTH_H + MODEL_BOX.y, half))
+    }
+
+    /// The floor in front of each ground-floor doorway, and inside the
+    /// entrance.
+    fn ways_in(l: &RoomLayout) -> Vec<Aabb> {
+        let reach = Vec3::new(DOOR_W / 2.0, 0.0, DOOR_W / 2.0);
+        let entrance = l.has_entrance.then_some(Vec3::NEG_Z * 0.5);
+        l.doors
+            .iter()
+            .filter(|d| d.floor == 0)
+            .map(|d| d.point - d.outward * 0.5)
+            .chain(entrance)
+            .map(|way| Aabb { min: way - reach, max: way + reach + Vec3::Y * DOOR_H })
+            .collect()
+    }
+
+    /// A folder with three glTF models or more is a sculpture hall: a
+    /// square room, the models on plinths evenly spaced in a square grid in
+    /// the middle of it (up to a hundred of them: any more are books),
+    /// bookcases along the walls only, and all of it clear of the doorways
+    /// and of each other.
+    #[test]
+    fn folders_of_models_are_sculpture_halls() {
+        for (models, images, files, rooms, readme) in [
+            (3, 0, 0, 0, false),
+            (4, 0, 40, 0, true),
+            (5, 3, 0, 1, true),
+            (10, 30, 0, 2, false),
+            (37, 0, 700, 3, true),
+            (100, 0, 0, 0, false),
+            (130, 2, 20, 9, true),
+        ] {
+            let case = format!("{models} models, {images} images, {files} files, {rooms} rooms");
+            let l = model_room(models, images, files, rooms, readme);
+            assert!(l.sculpture && l.round.is_none(), "{case}");
+            assert_eq!(l.width, l.depth, "{case}");
+            assert_eq!(l.models.len(), models.min(MAX_MODELS), "{case}");
+            assert_eq!(l.doors.len(), rooms, "{case}");
+            assert_eq!(l.pictures.len(), images, "{case}");
+            // The models past the hundredth are books, and no others.
+            let shelved = l.books.iter().filter(|b| fsread::is_model(&b.entry.name)).count();
+            assert_eq!(shelved, models - l.models.len(), "{case}");
+            assert!(l.models.iter().all(|m| l.books.iter().all(|b| b.entry.path != m.entry.path)), "{case}");
+            assert_eq!(l.readme.is_some(), readme, "{case}");
+
+            // A grid: rows as far apart as the plinths in them, the same
+            // everywhere, and far enough to walk between; about the middle
+            // of the room, well inside its walls.
+            let columns = hall_columns(l.models.len());
+            let at = |i: usize| l.models[i].place.pos;
+            let pitch = at(1).x - at(0).x;
+            assert!((HALL_PITCH - 1e-3..=HALL_MAX_PITCH + 1e-3).contains(&pitch), "{case}: {pitch} apart");
+            for i in 0..l.models.len() {
+                if i % columns > 0 {
+                    assert!((at(i) - at(i - 1) - Vec3::X * pitch).length() < 1e-3, "{case}: plinth {i} along its row");
+                }
+                if i >= columns && i / columns + 1 < l.models.len().div_ceil(columns) {
+                    assert!((at(i) - at(i - columns) + Vec3::Z * pitch).length() < 1e-3, "{case}: plinth {i} from the row before");
+                }
+                let p = at(i);
+                assert!(p.x.abs() <= l.width / 2.0 - HALL_MARGIN + 1e-3, "{case}: plinth {i} at {p}");
+                assert!(p.z <= -HALL_MARGIN + 1e-3 && p.z >= -l.depth + HALL_MARGIN - 1e-3, "{case}: plinth {i} at {p}");
+            }
+            let (lo, hi) = l.models.iter().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), m| (lo.min(m.place.pos), hi.max(m.place.pos)));
+            assert!(((lo + hi) / 2.0 - Vec3::new(0.0, 0.0, -l.depth / 2.0)).length() < 1e-3, "{case}: grid off centre");
+            if models >= columns * columns {
+                assert!((hi.x - lo.x - (lo.z - hi.z).abs()).abs() < 1e-3, "{case}: grid not square");
+            }
+
+            // Bookcases along the walls only, and nothing in the way of
+            // anything else.
+            assert!(l.units.iter().all(|u| u.kind == UnitKind::Wall), "{case}");
+            assert!(l.stands.is_empty(), "{case}");
+            let units: Vec<Aabb> = l.units.iter().map(unit_box).collect();
+            let ways = ways_in(&l);
+            for (i, m) in l.models.iter().enumerate() {
+                let b = model_box(m);
+                assert!(units.iter().all(|u| !overlaps(u, &b)), "{case}: plinth {i} in a bookcase");
+                assert!(ways.iter().all(|w| !overlaps(w, &b)), "{case}: plinth {i} in a doorway");
+                if let Some(readme) = &l.readme {
+                    let half = Vec3::new(PLINTH_HALF.x + 0.4, 0.0, PLINTH_HALF.y + 0.4);
+                    let around = Aabb { min: readme.pos - half, max: readme.pos + half + Vec3::Y * PLINTH_H };
+                    assert!(!overlaps(&around, &b), "{case}: plinth {i} crowds the README");
+                }
+            }
+            // The README is beside the way in, not in it, with room to
+            // stand in front of it.
+            if let Some(readme) = &l.readme {
+                let half = Vec3::new(PLINTH_HALF.x, 0.0, PLINTH_HALF.y);
+                let b = Aabb { min: readme.pos - half, max: readme.pos + half + Vec3::Y * PLINTH_H };
+                let reader = Aabb { min: b.min + Vec3::Z * 2.0 * PLINTH_HALF.y, max: b.max + Vec3::Z * 0.7 };
+                assert!(ways.iter().all(|w| !overlaps(w, &b)), "{case}: README in a doorway");
+                assert!(units.iter().all(|u| !overlaps(u, &b) && !overlaps(u, &reader)), "{case}: README in a bookcase");
+                assert!(readme.pos.z > -HALL_MARGIN + MODEL_PLINTH_HALF + PLINTH_HALF.y + 0.7, "{case}: README in the grid");
+            }
+        }
+    }
+
+    /// One or two models stand on plinths against the wall, in place of
+    /// bookcases, in whatever kind of room the folder is: an ordinary
+    /// one, one with floors, a rotunda of pictures, a repository's. So do
+    /// the first few of more, in a room that can't be a sculpture hall.
+    #[test]
+    fn a_few_models_stand_against_the_wall() {
+        let mut rooms = vec![
+            ("one".to_string(), model_room(1, 0, 0, 0, false), 1),
+            ("two with books".into(), model_room(2, 2, 300, 3, true), 2),
+            ("two with floors".into(), model_room(2, 0, 50, 12, true), 2),
+            ("two in a rotunda".into(), model_room(2, ROTUNDA_PICTURES + 5, 30, 2, true), 2),
+        ];
+        // A repository's rooms, small and large (where there is git): the
+        // heap of commits wants the floor.
+        for commits in [10, 3000] {
+            let name = format!("fv3d-modelrepo-{commits}-{}", std::process::id());
+            let root = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join(".git")).unwrap();
+            for i in 0..WALL_MODELS + 4 {
+                std::fs::write(root.join(format!("m{i:02}.gltf")), "{}").unwrap();
+            }
+            if gitlog::door(&root).is_some() {
+                gitlog::set_stats(&root, gitlog::fake_stats(commits, 3));
+                rooms.push((format!("repository of {commits}"), compute(&root, false, &HashSet::new()), WALL_MODELS));
+            }
+            std::fs::remove_dir_all(&root).unwrap();
+        }
+        for (case, l, models) in &rooms {
+            assert!(!l.sculpture, "{case}");
+            assert_eq!(l.models.len(), *models, "{case}");
+            let units: Vec<Aabb> = l.units.iter().map(unit_box).collect();
+            let ways = ways_in(l);
+            let boxes: Vec<Aabb> = l.models.iter().map(model_box).collect();
+            for (i, (m, b)) in l.models.iter().zip(&boxes).enumerate() {
+                assert!(l.books.iter().all(|book| book.entry.path != m.entry.path), "{case}: model {i} is a book too");
+                // On the ground, up against the wall and inside it.
+                let p = m.place.pos;
+                let to_wall = match &l.round {
+                    Some(r) => r.radius - (p - r.centre).length(),
+                    None => (l.width / 2.0 - p.x.abs()).min(-p.z).min(l.depth + p.z),
+                };
+                assert!(p.y == 0.0 && to_wall > MODEL_PLINTH_HALF && to_wall < 1.0, "{case}: model {i} is {to_wall} from the wall");
+                assert!(units.iter().all(|u| !overlaps(u, b)), "{case}: model {i} in a bookcase");
+                assert!(ways.iter().all(|w| !overlaps(w, b)), "{case}: model {i} in a doorway");
+                // Apart by more than the models are wide (the walls of
+                // round rooms aren't square to one another, so by that
+                // rather than by their boxes).
+                let apart = |o: &Model| (o.place.pos - p).length() > MODEL_BOX.x + 0.1;
+                assert!(l.models[..i].iter().all(apart), "{case}: model {i} in another");
+                // No picture hangs behind it.
+                for picture in &l.pictures {
+                    assert!((picture.place.pos - p).xz().length() > 0.55, "{case}: a picture behind model {i}");
+                }
+            }
+        }
+        // The rest of a repository's models are books.
+        if let Some((case, l, _)) = rooms.last().filter(|r| r.2 == WALL_MODELS) {
+            assert_eq!(l.books.iter().filter(|b| fsread::is_model(&b.entry.name)).count(), 4, "{case}");
+        }
+    }
+
+    /// A folder with a model in it is a room of its own, however small,
+    /// not a bookcase in its parent's room; a model too large to load is a
+    /// book like any other file.
+    #[test]
+    fn folders_with_models_are_rooms() {
+        let root = std::env::temp_dir().join(format!("fv3d-modeldirs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for file in ["plain/a.txt", "model/a.glb", "below/sub/b.gltf"] {
+            std::fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            std::fs::write(root.join(file), "{}").unwrap();
+        }
+        std::fs::File::create(root.join("huge.glb")).unwrap().set_len(fsread::MAX_MODEL_BYTES + 1).unwrap();
+        let l = compute(&root, false, &HashSet::new());
+        std::fs::remove_dir_all(&root).unwrap();
+        let doors: Vec<&str> = l.doors.iter().map(|d| d.entry.name.as_str()).collect();
+        assert_eq!(doors, ["below", "model"]);
+        assert_eq!(l.shelf_dirs, 1);
+        assert!(l.models.is_empty() && l.books.iter().any(|b| b.entry.name == "huge.glb"));
     }
 }

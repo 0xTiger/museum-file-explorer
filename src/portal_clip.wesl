@@ -27,6 +27,10 @@
 // reaches.
 //
 // Slot 0 is never clipped, and has no lights.
+//
+// A tag's high bit (`PLAIN_TAG`) marks the meshes of a glTF model (see
+// `world/models.rs`), whose colours are whatever its file has: their
+// alpha is no mark of anything that glints or glows.
 
 import bevy_pbr::render::{
     forward_io::{VertexOutput, FragmentOutput},
@@ -76,6 +80,9 @@ const GLINT_COLOR: vec3<f32> = vec3(2.2, 2.0, 1.5);
 // opaque all the same): steadily, blinking, or flickering like a failing
 // lamp. The status lamps and gauges of the engine room. Must match
 // `GLOW_ALPHA`, `BLINK_ALPHA` and `FLICKER_ALPHA` in world/engine.rs.
+// Must match `PLAIN_TAG` in world/models.rs.
+const PLAIN_TAG: u32 = 0x80000000u;
+
 const GLOW_ALPHA: f32 = 0.3;
 const BLINK_ALPHA: f32 = 0.2;
 const FLICKER_ALPHA: f32 = 0.1;
@@ -244,7 +251,9 @@ fn cell_light(p: vec3<f32>, n: vec3<f32>, slot: u32) -> vec3<f32> {
 
 @fragment
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
-    let slot = get_tag(in.instance_index);
+    let mesh_tag = get_tag(in.instance_index);
+    let slot = mesh_tag & ~PLAIN_TAG;
+    let marked = (mesh_tag & PLAIN_TAG) == 0u;
     if slot != 0u {
         let base = slot * SLOT_STRIDE;
         let count = min(u32(windows[base].x), MAX_EDGES);
@@ -267,10 +276,12 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     var pbr_input = pbr_input_from_standard_material(in, is_front);
     // Only vertex colours give an opaque material this alpha.
     let tag = pbr_input.material.base_color.a;
-    let glints = abs(tag - GLINT_ALPHA) < 0.02;
+    let glints = marked && abs(tag - GLINT_ALPHA) < 0.02;
     // How brightly it glows right now, if it is one of those that do.
     var glow = 0.0;
-    if abs(tag - GLOW_ALPHA) < 0.02 {
+    if !marked {
+        glow = 0.0;
+    } else if abs(tag - GLOW_ALPHA) < 0.02 {
         glow = 1.0;
     } else if abs(tag - BLINK_ALPHA) < 0.02 {
         glow = mix(0.06, 1.0, step(0.0, sin(globals.time * BLINK_RATE * 2.0 * PI)));

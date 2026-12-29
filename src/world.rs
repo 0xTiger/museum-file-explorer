@@ -46,7 +46,8 @@
 //! (see `engine.rs`), the canvases of its pictures, which are blank
 //! until their images are loaded (see `pictures.rs`), and the flecks that
 //! come off the rooms in a folder for temporary files and their books
-//! (see `dust.rs`). The moving parts of the machines in the halls of
+//! (see `dust.rs`), and the glTF models on their plinths, which aren't
+//! there until their files are read (see `models.rs`). The moving parts of the machines in the halls of
 //! machinery are entities of their own as well (see `machinery.rs`).
 
 use std::collections::{HashMap, HashSet};
@@ -65,6 +66,7 @@ use crate::flagstone;
 use crate::fsread::{self, Device, EntryKind, FsEntry};
 use crate::gitlog;
 use crate::layout::{self, *};
+use crate::marble;
 use crate::pcb;
 use crate::perf;
 use crate::player::{EYE_HEIGHT, Player};
@@ -74,6 +76,7 @@ mod engine;
 mod grand;
 mod htop;
 mod machinery;
+mod models;
 mod pictures;
 mod rotunda;
 mod shadow;
@@ -202,6 +205,7 @@ impl Plugin for WorldPlugin {
             .init_resource::<SeenRooms>()
             .init_resource::<PortalDebug>()
             .init_resource::<pictures::Loads>()
+            .add_observer(models::dress)
             .add_systems(Startup, (setup_assets, htop::setup).chain())
             .add_systems(
                 Update,
@@ -216,6 +220,7 @@ impl Plugin for WorldPlugin {
                     machinery::animate,
                     grand::animate,
                     pictures::load.after(stream_rooms),
+                    models::load.after(stream_rooms),
                     pictures::animate,
                 )
                     .in_set(WorldSystems),
@@ -617,8 +622,11 @@ struct Assets3d {
     /// and a puff of smoke one metre across.
     tongue: Handle<Mesh>,
     puff: Handle<Mesh>,
-    /// The statues of a repository's authors.
+    /// The statues of a repository's authors, and the plinths of models.
     marble: Mat,
+    /// The squares of a sculpture hall's floor (see `marble.rs`).
+    marble_pale: Mat,
+    marble_dark: Mat,
     /// The open README on its plinth: its pages and its cover.
     paper: Mat,
     leather: Mat,
@@ -737,6 +745,8 @@ fn setup_assets(
         tongue: meshes.add(tongue_mesh()),
         puff: meshes.add(boxes_mesh(&[(Transform::IDENTITY, [1.0; 4])])),
         marble: mat(Color::srgb(0.84, 0.82, 0.78), 0.45),
+        marble_pale: Handle::default(),
+        marble_dark: Handle::default(),
         paper: mat(Color::srgb(0.93, 0.89, 0.78), 0.9),
         leather: mat(Color::srgb(0.33, 0.07, 0.06), 0.55),
         book: mat(Color::WHITE, 0.85),
@@ -777,6 +787,17 @@ fn setup_assets(
         }),
         ..assets
     };
+    let mut marble = |dark: bool| {
+        add(StandardMaterial {
+            base_color_texture: Some(images.add(marble::texture(dark))),
+            // Polished.
+            perceptual_roughness: 0.22,
+            // Mesh UVs are in metres.
+            uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(1.0 / marble::TILE_METRES)),
+            ..default()
+        })
+    };
+    let assets = Assets3d { marble_pale: marble(false), marble_dark: marble(true), ..assets };
     let assets = Assets3d {
         screen: add(htop::material(assets.screen_image.clone())),
         circuit: add(StandardMaterial {
@@ -1707,7 +1728,11 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
 
     // Floor and ceiling.
     if !round {
-        machinery::floor(&mut b, assets, l, (-hw - t, z_n), (hw + t, z_s));
+        if l.sculpture {
+            models::floor(&mut b, assets, l, (-hw - t, z_n), (hw + t, z_s));
+        } else {
+            machinery::floor(&mut b, assets, l, (-hw - t, z_n), (hw + t, z_s));
+        }
         b.block(
             Vec3::new(-hw - t, top, z_n),
             Vec3::new(hw + t, top + 0.1, z_s),
@@ -1796,6 +1821,9 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
     }
     if let Some(readme) = &l.readme {
         build_lectern(&mut b, assets, readme);
+    }
+    for model in &l.models {
+        models::plinth(&mut b, assets, model);
     }
     engine::bases(&mut b, assets, l);
     htop::case(&mut b, assets, l, top);
@@ -2018,6 +2046,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         }
         lights.push(Vec3::new(x, top - 0.4, z));
     }
+    models::lamps(&mut b, assets, l, top);
 
     // Age shows: a cobweb in one of the top corners of a room whose files
     // are a year old on average, and a failing lamp after ten. Which corner
@@ -2054,6 +2083,7 @@ fn build_room(assets: &Assets3d, l: &RoomLayout, place: Place, floors: usize) ->
         && l.units.is_empty()
         && l.pictures.is_empty()
         && l.readme.is_none()
+        && l.models.is_empty()
         && l.marks.is_empty()
     {
         notes.push("(empty folder)".into());
@@ -2303,6 +2333,7 @@ fn spawn_room(
         htop::spawn(commands, assets, mesh_assets, l, meshes, room_slot, room_height(floors));
     }
     pictures::spawn(commands, assets, l, floors, meshes, room_slot);
+    models::spawn(commands, l, meshes, room_slot);
     machinery::spawn(commands, assets, l, place, root, meshes, room_slot, room_height(floors));
     grand::spawn(commands, assets, l, meshes, room_slot);
     if let Some(boxes) = crumbling {
@@ -2412,6 +2443,14 @@ fn spawn_room(
                 kind: InteractKind::Book,
                 entry: readme.entry.clone(),
                 bounds: place.boxed(lo, hi),
+            });
+        }
+        for model in &l.models {
+            let (lo, hi) = models::bounds();
+            p.spawn(Interactable {
+                kind: InteractKind::Book,
+                entry: model.entry.clone(),
+                bounds: place.compose(model.place).boxed(lo, hi),
             });
         }
         for mark in &l.marks {
@@ -3357,6 +3396,8 @@ mod tests {
             tongue: Handle::default(),
             puff: Handle::default(),
             marble: Handle::default(),
+            marble_pale: Handle::default(),
+            marble_dark: Handle::default(),
             paper: Handle::default(),
             leather: Handle::default(),
             book: Handle::default(),

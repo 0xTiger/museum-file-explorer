@@ -2,7 +2,8 @@
 //!
 //! This program is strictly read-only: it lists directories, reads metadata
 //! and reads the first few KiB of files for previews (all of an image or
-//! audio file, to show or play it). It never writes,
+//! audio file, to show or play it, and of a glTF model with the buffers and
+//! textures it refers to). It never writes,
 //! creates, moves or deletes anything, except its own config file (see
 //! `config.rs`), which it writes when a setting is changed. For git repositories it runs `git`
 //! to list and show their history, which only reads too. In `/proc` it reads
@@ -23,6 +24,7 @@ mod gitlog;
 mod hud;
 mod imageview;
 mod layout;
+mod marble;
 mod markdown;
 mod noise;
 mod pcb;
@@ -54,14 +56,26 @@ fn main() {
     explorer.show_hidden = config.show_hidden;
 
     App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Museum File Explorer".into(),
-                present_mode: player::present_mode(config.vsync),
-                ..default()
-            }),
-            ..default()
-        }))
+        .add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Museum File Explorer".into(),
+                        present_mode: player::present_mode(config.vsync),
+                        ..default()
+                    }),
+                    ..default()
+                })
+                // The only assets read from disk are the glTF models the
+                // world shows (see `world/models.rs`), which are wherever
+                // the folders walked through are, not in a folder of the
+                // program's own, and have no `.meta` files to look for.
+                .set(bevy::asset::AssetPlugin {
+                    unapproved_path_mode: bevy::asset::UnapprovedPathMode::Allow,
+                    meta_check: bevy::asset::AssetMetaCheck::Never,
+                    ..default()
+                }),
+        )
         .insert_resource(explorer)
         .insert_resource(config)
         .add_plugins((
